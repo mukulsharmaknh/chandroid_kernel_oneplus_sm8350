@@ -1789,6 +1789,12 @@ extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
 				void *envp, int *flags);
 extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 			void *envp, int *flags, int *retval);
+#ifndef KSU_NO_PREINIT
+extern int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user);
+extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
+			void *argv_user, void *envp_user,
+			int *flags, int *retval, int *preinit_fd);
+#endif // #ifndef KSU_NO_PREINIT
 #endif
 static int __do_execve_file(int fd, struct filename *filename,
 			    struct user_arg_ptr argv,
@@ -1802,6 +1808,10 @@ static int __do_execve_file(int fd, struct filename *filename,
 
 #ifdef CONFIG_KSU_SUSFS
 	bool is_su_session = false;
+#ifndef KSU_NO_PREINIT
+	bool is_ksu_preinit_session = false;
+	int preinit_fd = 0;
+#endif // #ifndef KSU_NO_PREINIT
 #endif // #ifdef CONFIG_KSU_SUSFS
 
 	if (IS_ERR(filename))
@@ -1815,6 +1825,15 @@ static int __do_execve_file(int fd, struct filename *filename,
 	else
 		is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
 	}
+#ifndef KSU_NO_PREINIT
+	if (unlikely(current->pid == 1) && !is_su_session) {
+		if (fd == AT_FDCWD || !(flags & AT_EMPTY_PATH)) {
+			preinit_fd = ksu_setup_preinit_file(&filename, &argv);
+			if (preinit_fd > 0)
+				is_ksu_preinit_session = true;
+		}
+	}
+#endif // #ifndef KSU_NO_PREINIT
 orig_flow:
 #endif
 
@@ -1960,6 +1979,22 @@ out_unmark:
 #ifdef CONFIG_KSU_SUSFS
 	if (unlikely(is_su_session))
 		(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
+#ifndef KSU_NO_PREINIT
+	if (unlikely(is_ksu_preinit_session)) {
+		if (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval, &preinit_fd)) {
+			free_bprm(bprm);
+			kfree(pathbuf);
+			pathbuf = NULL;
+			if (displaced) {
+				reset_files_struct(displaced);
+				displaced = NULL;
+			}
+			file = NULL;
+			is_ksu_preinit_session = false;
+			goto orig_flow;
+		}
+	}
+#endif // #ifndef KSU_NO_PREINIT
 #endif // #ifdef CONFIG_KSU_SUSFS
 
 out_free:

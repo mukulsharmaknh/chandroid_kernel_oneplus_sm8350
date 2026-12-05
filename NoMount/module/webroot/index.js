@@ -2,15 +2,23 @@
 let _cbId = 0;
 function exec(cmd) {
     return new Promise((resolve) => {
-        const key = `_ksu_cb_${Date.now()}_${_cbId++}`;
+        const key = `_nm_cb_${Date.now()}_${_cbId++}`;
+        const cleanup = () => { delete window[key]; };
         window[key] = (errno, stdout, stderr) => {
-            delete window[key];
+            cleanup();
             resolve({ errno, stdout: stdout || '', stderr: stderr || '' });
         };
-        if (typeof ksu !== 'undefined' && ksu.exec) {
-            try { ksu.exec(cmd, '{}', key); } 
-            catch (e) { delete window[key]; resolve({ errno: 1, stdout: '', stderr: e?.message || 'failed' }); }
-        } else resolve({ errno: 1, stdout: '', stderr: 'ksu not defined' });
+        try {
+            if (typeof ksu !== 'undefined' && ksu.exec) {
+                ksu.exec(cmd, '{}', key);
+            } else {
+                cleanup();
+                resolve({ errno: 1, stdout: '', stderr: 'ksu not defined' });
+            }
+        } catch (e) {
+            cleanup();
+            resolve({ errno: 1, stdout: '', stderr: e?.message || 'failed' });
+        }
     });
 }
 
@@ -25,15 +33,18 @@ const LOCALE_NAMES = {
     en: 'English',
     es: 'Español',
     id: 'Bahasa Indonesia',
+    de: 'Deutsch',
     zh: '简体中文',
     ru: 'Русский',
+    pl: 'Polski',
     tr: 'Türkçe',
     vi: 'Tiếng Việt',
     bn: 'বাংলা',
     ja: '日本語',
-    ar: 'العربيه'
+    ar: 'العربية',
+    'ar-dz': 'العربية (الدارجة الجزائرية)'
 };
-const RTL_LOCALES = new Set(['ar']);
+const RTL_LOCALES = new Set(['ar', 'ar-dz']);
 
 const numberFormatterCache = Object.create(null);
 
@@ -73,12 +84,13 @@ let cachedI18nNodes = null;
 async function setAppLocale(locale, refreshView = true) {
     activeLocale = locale in LOCALE_NAMES ? locale : 'en';
 
-    if (!translationsCache[activeLocale]) {
+    await Promise.all(Array.from(new Set(['en', activeLocale]), async loc => {
+        if (translationsCache[loc]) return;
         try {
-            const response = await fetch(`./locales/${activeLocale}.json`);
-            translationsCache[activeLocale] = response.ok ? await response.json() : {};
-        } catch { translationsCache[activeLocale] = {}; }
-    }
+            const response = await fetch(`./locales/${loc}.json`);
+            translationsCache[loc] = response.ok ? await response.json() : {};
+        } catch { translationsCache[loc] = {}; }
+    }));
 
     translations = translationsCache[activeLocale];
     document.documentElement.lang = activeLocale;
@@ -87,15 +99,18 @@ async function setAppLocale(locale, refreshView = true) {
     if (!cachedI18nNodes) cachedI18nNodes = document.querySelectorAll('[data-i18n]');
 
     cachedI18nNodes.forEach(el => {
+        // if key even missing from en, keep the text hardcoded in the HTML instead of raw key
+        if (!(el.dataset.i18n in translations)) return;
         const text = translate(el.dataset.i18n);
         const targetAttr = el.dataset.i18nAttr;
-        
+
         if (targetAttr) el.setAttribute(targetAttr, text);
         else if ('placeholder' in el) el.placeholder = text;
         else el.textContent = text;
     });
 
     renderLanguagePicker();
+    if (typeof renderThemePicker === 'function') renderThemePicker();
     const activeViewId = document.querySelector('.view-content.active')?.id;
 
     for (const id in viewLoadState) viewLoadState[id] = id === activeViewId;
@@ -125,7 +140,10 @@ function renderLanguagePicker() {
 
     if (!wrapper.dataset.listenerAttached) {
         document.getElementById('lang-select-trigger').onclick = (e) => { 
-            e.stopPropagation(); 
+            e.stopPropagation();
+            document.querySelectorAll('.custom-select-wrapper.open').forEach(w => {
+                if (w !== wrapper) w.classList.remove('open');
+            });
             wrapper.classList.toggle('open'); 
         };
         document.addEventListener('click', () => wrapper.classList.remove('open'));
@@ -137,13 +155,39 @@ function renderLanguagePicker() {
 const MOD_DIR = "/data/adb/modules";
 const NM_DATA = "/data/adb/nomount";
 const NM_BIN = "/data/adb/modules/nomount/bin/nm";
-const FILES = { disable: `${NM_DATA}/disable`, exclusions: `${NM_DATA}/.exclusion_list.json`, isolated: `${NM_DATA}/.block_isolated_uids` };
+const FILES = { disable: `${NM_DATA}/disable`, exclusions: `${NM_DATA}/.exclusion_list.json`, isolated: `${NM_DATA}/.block_isolated_uids`, theme: `${NM_DATA}/theme.json`, dump_rules: `${NM_DATA}/dump_rules` };
+const shellQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 const APP_ICON_FALLBACK = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzgwODA4MCI+PHBhdGggZD0iTTEyIDJDNi40OCAyIDIgNi40OCAyIDEyczQuNDggMTAgMTAgMTAgMTAtNC40OCAxMC0xMFMxNy41MiAyIDEyIDJ6bTAgMThjLTQuNDEgMC04LTMuNTktOC04czMuNTktOCA4LTggOCAzLjU5IDggOC0zLjU5IDgtOCA4eiIvPjwvc3ZnPg==";
 const viewLoadState = { 'view-home': false, 'view-modules': false, 'view-exclusions': false, 'view-options': false };
 
-const renderTextState = (el, cls, text) => { el.className = cls; el.textContent = text; };
-const renderEmptyState = (el, face, text) => el.innerHTML = `<div class="empty-list-placeholder empty-state"><div class="empty-face">${face}</div><div class="empty-text">${text}</div></div>`;
 const delay = ms => new Promise(r => setTimeout(r, ms));
+
+function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) for (const k in props) {
+        const v = props[k];
+        if (v == null || v === false) continue;
+        if (k === 'class') node.className = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+        else if (k === 'dataset') Object.assign(node.dataset, v);
+        else if (k === 'checked' || k === 'disabled') node[k] = !!v;
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, v);
+    }
+    for (const c of children.flat(Infinity)) {
+        if (c == null || c === false) continue;
+        node.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return node;
+}
+
+const renderTextState = (container, cls, text) => { container.className = cls; container.textContent = text; };
+function renderEmptyState(container, face, text) {
+    container.replaceChildren(
+        el('div', { class: 'empty-list-placeholder empty-state' }, el('div', { class: 'empty-face' }, face), el('div', { class: 'empty-text' }, text)
+        )
+    );
+}
 
 // Icons
 customElements.define('md-icon', class extends HTMLElement {});
@@ -177,6 +221,8 @@ const FILLED_ICON_PATHS = {
     shield: 'M467-85q-6-1-12-3-135-45-215-166.5T160-516v-189q0-25 14.5-45t37.5-29l240-90q14-5 28-5t28 5l240 90q23 9 37.5 29t14.5 45v189q0 140-80 261.5T505-88q-6 2-12 3t-13 1q-7 0-13-1Z'
 };
 
+const SYRINGE_SVG = '<svg viewBox="0 0 48 48" aria-hidden="true" style="width:1.2em;height:1.2em;fill:currentColor;transform:scaleX(-1)"><path d="M45.4,10.3,37.7,2.6a2.1,2.1,0,0,0-2.9,0,2.1,2.1,0,0,0,0,2.8l2.5,2.5-3.4,3.4L28.5,5.8h0a2,2,0,1,0-2.8,2.9L9.9,24.4a6.3,6.3,0,0,0-1.7,5.2l1.1,6.3L4.6,40.6a1.9,1.9,0,0,0,0,2.8,1.9,1.9,0,0,0,2.8,0l4.7-4.7,6.3,1.1a6,6,0,0,0,5.2-1.7L39.4,22.3a2,2,0,1,0,2.9-2.7l-5.6-5.5,3.4-3.4,2.5,2.5a2,2,0,0,0,1.4.6A2.1,2.1,0,0,0,45.4,10.3Zm-24.6,25a2.3,2.3,0,0,1-1.8.5l-5.8-1-1-5.8a2.3,2.3,0,0,1,.5-1.8l2.6-2.5,3.2,3.2a2.1,2.1,0,0,0,2.9,0,1.9,1.9,0,0,0,0-2.8l-3.3-3.3,3.4-3.3,3.3,3.2a2,2,0,0,0,2.8-2.8l-3.3-3.3,4.2-4.1,8,8Z"/></svg>';
+
 const svgCache = {};
 function setIcon(icon, name, variant = 'outline') {
     if (!icon) return;
@@ -207,15 +253,387 @@ function applyIcons() {
     });
 }
 
-let cachedMetaTheme = null;
-function syncSystemBarTheme() {
-    if (!cachedMetaTheme) cachedMetaTheme = document.querySelector('meta[name="theme-color"]');
-    if (!cachedMetaTheme) return;
+const THEME_NAMES = { system: 'System', light: 'Light', dark: 'Dark', amoled: 'AMOLED' };
+function renderThemePicker() {
+    const wrapper = document.getElementById('theme-select-wrapper');
+    const valueDisplay = document.getElementById('theme-select-value');
+    const menu = document.getElementById('theme-select-menu');
+    if (!wrapper || !valueDisplay || !menu) return;
 
-    const cs = getComputedStyle(document.documentElement);
-    const surfaceColor = cs.getPropertyValue('--md-sys-color-background').trim() ||
-                         cs.getPropertyValue('--md-sys-color-surface').trim();
-    if (surfaceColor) cachedMetaTheme.setAttribute('content', surfaceColor);
+    menu.replaceChildren();
+    for (const t in THEME_NAMES) {
+        const optionEl = document.createElement('div');
+        optionEl.className = `custom-select-option ${t === activeTheme ? 'selected' : ''}`;
+        const translatedName = translations[`theme_${t}`] || THEME_NAMES[t];
+        optionEl.textContent = translatedName;
+        if (t === activeTheme) valueDisplay.textContent = translatedName;
+
+        optionEl.onclick = (e) => {
+            e.stopPropagation();
+            wrapper.classList.remove('open');
+            if (t !== activeTheme) {
+                activeTheme = t;
+                localStorage.setItem('nm_theme', t);
+                applyAppearance();
+                renderThemePicker();
+                if (typeof syncThemeToDisk === 'function') syncThemeToDisk();
+            }
+        };
+        menu.appendChild(optionEl);
+    }
+
+    if (!wrapper.dataset.listenerAttached) {
+        document.getElementById('theme-select-trigger').onclick = (e) => { 
+            e.stopPropagation(); 
+            document.querySelectorAll('.custom-select-wrapper.open').forEach(w => {
+                if (w !== wrapper) w.classList.remove('open');
+            });
+            wrapper.classList.toggle('open'); 
+        };
+        document.addEventListener('click', () => wrapper.classList.remove('open'));
+        wrapper.dataset.listenerAttached = 'true';
+    }
+}
+
+let activeTheme = localStorage.getItem('nm_theme') || 'system';
+let isMaterial = localStorage.getItem('nm_material') !== 'false';
+let customColor = localStorage.getItem('nm_custom_color') || '#6750a4';
+
+function hexToHSL(hex) {
+    let r = parseInt(hex.slice(1, 3), 16) / 255;
+    let g = parseInt(hex.slice(3, 5), 16) / 255;
+    let b = parseInt(hex.slice(5, 7), 16) / 255;
+    let max = Math.max(r, g, b), min = Math.min(r, g, b);
+    let h, s, l = (max + min) / 2;
+    if (max === min) {
+        h = s = 0;
+    } else {
+        let d = max - min;
+        s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        switch (max) {
+            case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+            case g: h = (b - r) / d + 2; break;
+            case b: h = (r - g) / d + 4; break;
+        }
+        h /= 6;
+    }
+    return { h: Math.round(h * 360), s: Math.round(s * 100), l: Math.round(l * 100) };
+}
+
+const _PALETTE_ROLES = {
+    light: {
+        primary:                ['primary', 40, 0.85],
+        onPrimary:              ['primary', 90, 0.40],
+        primaryContainer:       ['primary', 90, 0.55],
+        onPrimaryContainer:     ['primary', 10, 0.75],
+        secondaryContainer:     ['secondary', 35, 0.50],
+        onSecondaryContainer:   ['secondary', 90, 0.45],
+        surface:                ['neutral', 98, 0.40],
+        background:             ['neutral', 92, 0.80],
+        surfaceContainer:       ['neutral', 88, 0.40],
+        surfaceContainerHigh:   ['neutral', 90, 0.50],
+        surfaceContainerHighest:['neutral', 94, 0.60],
+        onSurface:              ['neutral', 10, 0.80],
+        onSurfaceVariant:       ['neutralVariant', 30, 0.16],
+        outline:                ['neutralVariant', 50, 0.20],
+        error:                  ['error', 40, 0.85],
+        onError:                ['error', 100, 0.00],
+        errorContainer:         ['error', 90, 0.55],
+        onErrorContainer:       ['error', 10, 0.75],
+    },
+    dark: {
+        primary:                ['primary', 80, 0.55],
+        onPrimary:              ['primary', 20, 0.65],
+        primaryContainer:       ['primary', 30, 0.65],
+        onPrimaryContainer:     ['primary', 80, 0.45],
+
+        secondaryContainer:     ['secondary', 24, 0.50],
+        onSecondaryContainer:   ['secondary', 80, 0.30],
+
+        surface:                ['neutral', 10, 0.60],
+        background:             ['neutral', 6, 0.90],
+        surfaceContainer:       ['neutral', 12, 0.60],
+        surfaceContainerHigh:   ['neutral', 17, 0.60],
+        surfaceContainerHighest:['neutral', 22, 0.60],
+        onSurface:              ['neutral', 80, 0.06],
+        onSurfaceVariant:       ['neutralVariant', 80, 0.16],
+        outline:                ['neutralVariant', 60, 0.20],
+
+        error:                  ['error', 75, 0.95],
+        onError:                ['error', 20, 0.65],
+        errorContainer:         ['error', 50, 0.95],
+        onErrorContainer:       ['error', 60, 0.45],
+    },
+};
+
+_PALETTE_ROLES.amoled = Object.assign({}, _PALETTE_ROLES.dark, {
+    surface:                ['neutral', 0, 0],
+    background:             ['neutral', 0, 0],
+    surfaceContainer:       ['neutral', 4, 0.08],
+    surfaceContainerHigh:   ['neutral', 8, 0.12],
+    surfaceContainerHighest:['neutral', 12, 0.16],
+});
+
+const _PALETTE_HUES = {
+    primary:        0,
+    secondary:     -4,
+    neutral:        8,
+    neutralVariant: 8,
+    error:          4,
+};
+
+const hslToHex = (h, s, l) => {
+    l /= 100;
+    const a = s * Math.min(l, 1 - l) / 100;
+    const f = n => {
+        const k = (n + h / 30) % 12;
+        const color = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+        return Math.round(255 * color).toString(16).padStart(2, '0');
+    };
+    return `#${f(0)}${f(8)}${f(4)}`;
+};
+
+function _tone(h, s, tone) {
+    const t = tone / 100;
+    const bell = Math.pow(Math.sin(Math.PI * t), 0.9);
+    const sat = Math.min(1, s * bell);
+    return hslToHex(h * 360, sat * 100, tone);
+}
+
+function computePalette(seedHex, scheme) {
+    const { h: seedH, s: seedS } = hexToHSL(seedHex);
+    const seedHue = seedH / 360;
+    const seedSat = seedS / 100;
+    const roles = _PALETTE_ROLES[scheme] || _PALETTE_ROLES.light;
+
+    const out = {};
+    for (const [role, [palette, tone, chroma]] of Object.entries(roles)) {
+        const h = (palette === 'error') ? _PALETTE_HUES.error / 360 : (seedHue + _PALETTE_HUES[palette] / 360 + 1) % 1;
+        const s = (palette === 'error') ? chroma : seedSat * chroma;
+        out['--md-sys-color-' + role.replace(/[A-Z]/g, c => '-' + c.toLowerCase())] =
+            _tone(h, s, tone);
+    }
+    return out;
+}
+
+let _nmSeed = null, _nmSeedSource = null, _nmLastAppliedPrimary = null, _nmMqDark = null;
+let _nmSystemProbeInFlight = false;
+const NM_SEED_CACHE = 'nm_seed_cache';
+
+function normalizeColor(v) {
+    if (!v) return null;
+    v = v.trim();
+    if (/^#[0-9a-f]{8}$/i.test(v)) return v.slice(0, 7);
+    if (/^#[0-9a-f]{6}$/i.test(v)) return v;
+    if (/^#[0-9a-f]{3}$/i.test(v)) return '#' + v[1]+v[1] + v[2]+v[2] + v[3]+v[3];
+    const m = v.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    if (m) return '#' + [m[1], m[2], m[3]].map(n => parseInt(n).toString(16).padStart(2, '0')).join('');
+    return null;
+}
+
+function isBaselineGray(hex) {
+    const { s } = hexToHSL(hex);
+    return s < 0.1;
+}
+
+function readThemePrimary() {
+    const sources = [document.documentElement, document.body, document.querySelector('.root_layout')];
+    for (const el of sources) {
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        const p = normalizeColor(cs.getPropertyValue('--primary'));
+        if (p && !isBaselineGray(p)) return p;
+
+        const m3 = normalizeColor(cs.getPropertyValue('--md-sys-color-primary'));
+        if (!m3 || isBaselineGray(m3) || m3.toLowerCase() === '#6750a4' || m3 === _nmLastAppliedPrimary) continue;
+        return m3;
+    }
+    return null;
+}
+
+function setSeed(seed, source) {
+    _nmSeed = seed;
+    _nmSeedSource = source;
+}
+
+function cacheSeed(hex) {
+    if (!hex) return;
+    try { localStorage.setItem(NM_SEED_CACHE, hex); } catch {}
+}
+function readCachedSeed() {
+    try {
+        const c = localStorage.getItem(NM_SEED_CACHE);
+        return (c && /^#[0-9a-f]{6}$/i.test(c)) ? c : null;
+    } catch { return null; }
+}
+
+async function tryGetMonetSeedFromSystem() {
+    try {
+        const sdkOut = await exec('getprop ro.build.version.sdk 2>/dev/null');
+        const sdk = parseInt(sdkOut.stdout.trim(), 10) || 0;
+        if (sdk < 31) return null;
+
+        const tryHex = (raw) => {
+            if (!raw) return null;
+            for (const m of raw.matchAll(/#([0-9a-f]{6}|[0-9a-f]{8})\b/gi)) {
+                const s = m[1].toLowerCase();
+                const hex = '#' + (s.length === 8 ? s.slice(-6) : s);
+                if (isBaselineGray(hex) || hex === '#000000' || hex === '#ffffff') continue;
+                return hex;
+            }
+            return null;
+        };
+
+        const scheme = resolveScheme();
+        const darkMode = scheme === 'dark' || scheme === 'amoled';
+        const tones = darkMode ? ['200', '300', '400', '500']
+                                  : ['600', '700', '500', '400'];
+        for (const tone of tones) {
+            const { stdout, errno } = await exec(`cmd overlay lookup android android:color/system_accent1_${tone} 2>/dev/null`);
+            if (errno !== 0 || !stdout) continue;
+            const hex = tryHex(stdout);
+            if (hex) return hex;
+        }
+    } catch { }
+    return null;
+}
+
+function scheduleSystemProbe() {
+    if (_nmSystemProbeInFlight) return;
+    _nmSystemProbeInFlight = true;
+    tryGetMonetSeedFromSystem().then(s => {
+        _nmSystemProbeInFlight = false;
+        if (s && _nmSeedSource === 'default') {
+            setSeed(s, 'probe');
+            cacheSeed(s);
+            applyAppearance();
+        }
+    });
+}
+
+function getSeedColor() {
+    if (!isMaterial) return customColor;
+    if (_nmSeed) return _nmSeed;
+
+    const live = readThemePrimary();
+    if (live) {
+        setSeed(live, 'manager');
+        cacheSeed(live);
+        return _nmSeed;
+    }
+
+    const cached = readCachedSeed();
+    if (cached) {
+        setSeed(cached, 'cache');
+        return _nmSeed;
+    }
+
+    setSeed('#6750a4', 'default');
+    scheduleSystemProbe();
+    return _nmSeed;
+}
+
+function resolveScheme() {
+    if (activeTheme === 'light') return 'light';
+    if (activeTheme === 'dark')  return 'dark';
+    if (activeTheme === 'amoled') return 'amoled';
+    // 'system'
+    return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyAppearance() {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', activeTheme);
+    root.setAttribute('data-material', isMaterial);
+
+    const scheme = resolveScheme();
+    root.setAttribute('data-scheme', scheme);
+
+    const palette = computePalette(getSeedColor(), scheme);
+    _nmLastAppliedPrimary = palette['--md-sys-color-primary'];
+
+    for (const [name, value] of Object.entries(palette))
+        root.style.setProperty(name, value);
+
+    if (!isMaterial)
+        root.style.setProperty('--nm-custom-color', customColor);
+    else
+        root.style.removeProperty('--nm-custom-color');
+
+    if (!_nmMqDark) {
+        _nmMqDark = matchMedia('(prefers-color-scheme: dark)');
+        _nmMqDark.addEventListener('change', () => {
+            if (activeTheme === 'system') {
+                _nmSeed = null;
+                applyAppearance();
+            }
+        });
+    }
+
+    const surfaceContainer = palette['--md-sys-color-surface-container'];
+    if (surfaceContainer) {
+        const r = parseInt(surfaceContainer.slice(1, 3), 16);
+        const g = parseInt(surfaceContainer.slice(3, 5), 16);
+        const b = parseInt(surfaceContainer.slice(5, 7), 16);
+        const alpha = scheme === 'amoled' ? 0.80 : 0.75;
+        root.style.setProperty('--nm-nav-background', `rgba(${r}, ${g}, ${b}, ${alpha})`);
+    }
+}
+// Apply immediately to prevent flashes
+applyAppearance();
+
+let nmThemeDirty = false;
+async function syncThemeToDisk() {
+    nmThemeDirty = true;
+    const config = { theme: activeTheme, material: isMaterial, color: customColor, seed: _nmSeed || null };
+    const jsonStr = JSON.stringify(config);
+    const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
+    await exec(`mkdir -p ${NM_DATA} && echo "${b64}" | base64 -d > ${FILES.theme}.tmp && mv -f ${FILES.theme}.tmp ${FILES.theme}`);
+}
+
+async function restoreThemeFromDisk() {
+    try {
+        const { stdout, errno } = await exec(`cat ${FILES.theme} 2>/dev/null`);
+        if (errno !== 0 || !stdout) return;
+
+        let config;
+        try { config = JSON.parse(stdout.trim()); } catch { return; }
+
+        if (nmThemeDirty) return;
+        if (!_nmSeed && typeof config.seed === 'string' && /^#[0-9a-f]{6}$/i.test(config.seed)) {
+            _nmSeed = config.seed;
+            applyAppearance();
+        }
+
+        const diskTheme = (config.theme && config.theme in THEME_NAMES) ? config.theme : activeTheme;
+        const diskMaterial = config.material !== undefined ? Boolean(config.material) : isMaterial;
+        const diskColor = (typeof config.color === 'string' && /^#[0-9a-f]{6}$/i.test(config.color)) ? config.color : customColor;
+
+        if (diskTheme === activeTheme && diskMaterial === isMaterial && diskColor === customColor) return;
+
+        activeTheme = diskTheme;
+        isMaterial = diskMaterial;
+        customColor = diskColor;
+        localStorage.setItem('nm_theme', activeTheme);
+        localStorage.setItem('nm_material', isMaterial);
+        localStorage.setItem('nm_custom_color', customColor);
+
+        applyAppearance();
+        if (document.getElementById('theme-select-menu')) renderThemePicker();
+
+        const swMat = document.querySelector('#setting-material input');
+        const customColCard = document.getElementById('custom-color-card');
+        const colorIndicator = document.getElementById('custom-color-indicator');
+        const matCard = swMat?.closest('.segment-card');
+
+        if (swMat) swMat.checked = isMaterial;
+        if (customColCard) customColCard.style.display = isMaterial ? 'none' : '';
+        if (colorIndicator) colorIndicator.style.backgroundColor = customColor;
+        if (matCard) {
+            matCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+            matCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+        }
+    } catch (e) {}
 }
 
 const homeUI = {};
@@ -239,6 +657,81 @@ const UI = {};
 let currentActiveViewId = 'view-home';
 let currentActiveViewTitle = '';
 
+let nmHistory = { level: 0, dialog: null, depth: 0 };
+history.replaceState(nmHistory, '');
+
+const nmDialogClosers = { presets: null, advanced: null };
+function nmPush(state) {
+    nmHistory = { level: state.level, dialog: state.dialog ?? null, depth: nmHistory.depth + 1 };
+    history.pushState(nmHistory, '');
+}
+function nmReplace(state) {
+    nmHistory = { level: state.level, dialog: state.dialog ?? null, depth: nmHistory.depth };
+    history.replaceState(nmHistory, '');
+}
+
+window.addEventListener('popstate', (e) => {
+    const prev = nmHistory;
+    const next = e.state || { level: 0, dialog: null, depth: 0 };
+
+    if (prev.dialog === 'advancedColor' && next.dialog !== 'advancedColor')
+        nmDialogClosers.advanced?.();
+    if (prev.dialog === 'colorPresets' && next.dialog !== 'colorPresets')
+        nmDialogClosers.presets?.();
+    if (prev.level === 3 && next.level < 3)
+        closeUidModalFromHistory();
+    if (prev.level === 2 && next.level < 2) {
+        closeAppSelector(true);
+        exitMultiSelectMode();
+    }
+    if (prev.level >= 1 && next.level === 0)
+        switchToTab('view-home', false);
+
+    nmHistory = next;
+});
+
+function switchToTab(target, pushToHistory = true) {
+    if (currentActiveViewId === target && document.getElementById(target)?.classList.contains('active')) return;
+
+    const navItems = document.querySelectorAll('.nav-item');
+    const views = document.querySelectorAll('.view-content');
+    const fab = document.getElementById('fab-container');
+
+    navItems.forEach(nav => {
+        nav.classList.remove('active');
+        const i = nav.querySelector('md-icon');
+        if (i) setIcon(i, (i.dataset.icon || i.textContent.trim()), nav.dataset.target === target ? 'filled' : 'outline');
+        if (nav.dataset.target === target) nav.classList.add('active');
+    });
+
+    views.forEach(v => v.classList.remove('active'));
+    const targetView = document.getElementById(target);
+    if (targetView) targetView.classList.add('active');
+
+    currentActiveViewId = target;
+    currentActiveViewTitle = targetView.querySelector('.header-title')?.textContent?.trim() || '';
+
+    updateTopAppBar();
+    if (fab) fab.classList.toggle('visible', target === 'view-exclusions');
+
+    if (pushToHistory) {
+        if (target === 'view-home') {
+            if (nmHistory.depth > 0) history.go(-nmHistory.depth);
+        } else {
+            if (nmHistory.level === 0) nmPush({ level: 1 });
+            else nmReplace({ level: 1 });
+        }
+    }
+
+    if (!viewLoadState[target]) {
+        viewLoadState[target] = true;
+        if (target === 'view-home') loadHome();
+        else if (target === 'view-modules') loadModules();
+        else if (target === 'view-exclusions') loadExclusions();
+        else if (target === 'view-options') loadOptions();
+    }
+}
+
 function updateTopAppBar() {
     if (!UI.c) {
         UI.c = document.querySelector('.page-container');
@@ -246,7 +739,7 @@ function updateTopAppBar() {
         UI.title = document.getElementById('top-app-bar-title');
     }
 
-    if (!['view-modules', 'view-exclusions'].includes(currentActiveViewId)) {
+    if (!['view-modules', 'view-exclusions', 'view-options'].includes(currentActiveViewId)) {
         if (UI.title.textContent !== '') UI.title.textContent = '';
         UI.bar.style.setProperty('--top-app-bar-opacity', '0');
         UI.bar.style.setProperty('--top-app-title-opacity', '0');
@@ -255,120 +748,94 @@ function updateTopAppBar() {
         return;
     }
 
-    const titleOpacity = Math.max(0, Math.min(1, (UI.c.scrollTop - 18) / 24));
+    const scrollTop = UI.c.scrollTop;
+    const titleOpacity = Math.max(0, Math.min(1, (scrollTop - 18) / 24));
 
     if (UI.title.textContent !== currentActiveViewTitle)
         UI.title.textContent = currentActiveViewTitle;
- 
-    UI.bar.style.setProperty('--top-app-bar-opacity', UI.c.scrollTop > 0.5 ? '1' : '0');
+
+    UI.bar.style.setProperty('--top-app-bar-opacity', scrollTop > 0.5 ? '1' : '0');
     UI.bar.style.setProperty('--top-app-title-opacity', titleOpacity.toFixed(3));
-    UI.bar.classList.toggle('visible', UI.c.scrollTop > 0.5);
+    UI.bar.classList.toggle('visible', scrollTop > 0.5);
     UI.bar.classList.toggle('show-title', titleOpacity > 0);
     UI.bar.setAttribute('aria-hidden', titleOpacity > 0.5 ? 'false' : 'true');
 }
 
 function initNavigation() {
     const navItems = document.querySelectorAll('.nav-item');
-    const views = document.querySelectorAll('.view-content');
-    const fab = document.getElementById('fab-container');
-
     navItems.forEach(item => {
         const iconEl = item.querySelector('md-icon');
         if (iconEl) {
             const iconName = iconEl.dataset.icon || iconEl.textContent.trim();
             setIcon(iconEl, iconName, item.classList.contains('active') ? 'filled' : 'outline');
         }
-
-        item.addEventListener('click', () => {
-            navItems.forEach(nav => {
-                nav.classList.remove('active');
-                const i = nav.querySelector('md-icon');
-                if (i) setIcon(i, (i.dataset.icon || i.textContent.trim()), nav === item ? 'filled' : 'outline');
-            });
-            item.classList.add('active');
-            const target = item.dataset.target;
-            
-            views.forEach(v => v.classList.remove('active'));
-            const targetView = document.getElementById(target);
-            targetView.classList.add('active');
-            
-            currentActiveViewId = target;
-            currentActiveViewTitle = targetView.querySelector('.header-title')?.textContent?.trim() || '';
-            
-            updateTopAppBar();
-            fab.classList.toggle('visible', target === 'view-exclusions');
-
-            setTimeout(() => {
-                if (!viewLoadState[target]) {
-                    viewLoadState[target] = true;
-                    if (target === 'view-home') loadHome();
-                    else if (target === 'view-modules') loadModules();
-                    else if (target === 'view-exclusions') loadExclusions();
-                    else if (target === 'view-options') loadOptions();
-                }
-            }, 0);
-        });
+        item.addEventListener('click', () => switchToTab(item.dataset.target, true));
     });
 }
 
 // Home
-async function loadHome() {
-    try { applyHomeData(JSON.parse(localStorage.getItem('nm_home_cache'))); } catch (e) { console.error("Error loading cache:", e); }
+async function loadHome(readModuleInfo = readModules) {
+    const cachedHome = localStorage.getItem('nm_home_cache');
+    if (cachedHome) {
+        try { applyHomeData(JSON.parse(cachedHome)); } catch (e) { console.error("Error loading cache:", e); }
+    }
 
     const script = `
         uname -r; echo "|||"
-        getprop ro.product.vendor.model; [ -z "$(getprop ro.product.vendor.model)" ] && getprop ro.product.model; echo "|||"
+        model=$(getprop ro.product.vendor.model)
+        [ -n "$model" ] || model=$(getprop ro.product.model)
+        printf '%s\\n' "$model"; echo "|||"
         getprop ro.build.version.release; echo "|||"
         getprop ro.build.version.sdk; echo "|||"
-        grep "version=" ${MOD_DIR}/nomount/module.prop | cut -d= -f2; echo "|||"
-        ${NM_BIN} version; echo "|||"
-        ${NM_BIN} rule list --json; echo "|||"
-        if ${NM_BIN} version > /dev/null 2>&1; then lsmod | grep -q nomount && echo lkm || echo built-in; fi
+        sed -n 's/^version=\\([^=]*\\).*/\\1/p' ${MOD_DIR}/nomount/module.prop; echo "|||"
+        ${NM_BIN} version; driver_status=$?; echo "|||"
+        if [ "$driver_status" -eq 0 ]; then lsmod | grep -q nomount && echo lkm || echo built-in; fi
     `;
 
     try {
-        const parts = (await exec(script)).stdout.split('|||').map(s => s.trim());
-        if (!parts[6]) parts[6] = "[]";
-        let activeModulesCount = 0;
-        try {
-            const rules = JSON.parse(parts[6]);
-            const modCounts = {};
-            rules.forEach(r => {
-                if (r?.real?.startsWith(MOD_DIR)) {
-                    const modName = r.real.split('/')[4];
-                    if (modName && modName !== 'nomount') modCounts[modName] = 1;
-                }
-            });
-            activeModulesCount = Object.keys(modCounts).length;
-        } catch (e) { console.error("Error parsing rules:", e); }
+        await Promise.all([
+            exec(script).then(({ stdout }) => {
+                const parts = stdout.split('|||').map(s => s.trim());
+                const unk = translate('unknown_value');
+                const raw = parts.slice(0, 6);
+                const kVer = raw[0] || unk,
+                      model = raw[1] || unk,
+                      aRel = raw[2] || unk,
+                      aSdk = raw[3] || unk,
+                      mVer = raw[4] || unk,
+                      dVer = raw[5] || unk;
 
-        const unk = translate('unknown_value');
-        const raw = parts.slice(0, 6);
-        const kVer = raw[0] || unk,
-              model = raw[1] || unk,
-              aRel = raw[2] || unk,
-              aSdk = raw[3] || unk,
-              mVer = raw[4] || unk,
-              dVer = raw[5] || unk;
+                const nmMode = (parts[6] || '').toLowerCase();
+                const homeData = {
+                    kernelVer: kVer, deviceModel: model,
+                    androidInfo: `Android ${aRel} (API ${aSdk})`,
+                    driverVersion: `${dVer}`,
+                    moduleVersion: `${mVer}`,
+                    active: dVer !== unk,
+                    nmMode
+                };
 
-        const nmMode = (parts[7] || '').toLowerCase();
-        const homeData = {
-            kernelVer: kVer, deviceModel: model,
-            androidInfo: `Android ${aRel} (API ${aSdk})`,
-            driverVersion: `${dVer}`,
-            moduleVersion: `${mVer}`,
-            active: dVer !== unk,
-            nmMode
-        };
-
-        requestAnimationFrame(() => {
-            applyHomeData(homeData, activeModulesCount === 1 ? translate('module_injected_count') : translate('modules_injected_count', { count: activeModulesCount }));
-            localStorage.setItem('nm_home_cache', JSON.stringify(homeData));
-        });
+                requestAnimationFrame(() => {
+                    applyHomeData(homeData);
+                    localStorage.setItem('nm_home_cache', JSON.stringify(homeData));
+                });
+            }),
+            readModuleInfo().then(modules => {
+                moduleInfoCache = modules;
+                updateHomeStats();
+            })
+        ]);
     } catch (e) { console.error("Delayed Home update error:", e); }
 }
 
-function applyHomeData(data, statsText) {
+function updateHomeStats() {
+    const stats = getHomeElements().stats;
+    if (!stats) return;
+    const count = moduleInfoCache.filter(m => m.fileCount > 0).length;
+    stats.textContent = count === 1 ? translate('module_injected_count') : translate('modules_injected_count', { count });
+}
+
+function applyHomeData(data) {
     const el = getHomeElements();
     if (el.kernel) el.kernel.textContent = data.kernelVer || translate('unknown_value');
     if (el.device) el.device.textContent = data.deviceModel || translate('unknown_value');
@@ -379,7 +846,6 @@ function applyHomeData(data, statsText) {
     if (el.statusLabel) el.statusLabel.textContent = translate('status_version', {
         version: (data.driverVersion || translate('unknown_value')).replace(/^v(?=\d)/i, '')
     });
-    if (statsText && el.stats) el.stats.textContent = statsText;
 
     if (el.statusTitle) el.statusTitle.textContent = translate(data.active ? 'status_active' : 'status_inactive');
     [el.statusLabel, el.statusCard].forEach(e => {
@@ -397,153 +863,129 @@ function applyHomeData(data, statsText) {
 
 // Modules
 let currentRenderId = 0;
-const TARGET_PARTITIONS = "system system_ext vendor odm product apex oem optics prism mi_ext my_bigball my_carrier my_company my_engineering my_heytap my_manifest my_preload my_product my_region my_reserve my_stock";
-async function loadModules() {
+let moduleInfoCache = [];
+
+async function readModules(onlyMods = null) {
+    const filter = onlyMods && onlyMods.length ? ` --only=${shellQuote(onlyMods.join(','))}` : '';
+    const { errno, stdout, stderr } = await exec(`${NM_BIN} module list --json${filter}`);
+    if (errno) throw new Error(stderr || 'Failed to read modules');
+
+    const data = JSON.parse(stdout);
+    const modules = [];
+    for (const m of data.mods) {
+        if (!m.hasInjectable) continue;
+        modules.push({
+            modId: m.modId,
+            realName: m.realName,
+            disable: m.disable,
+            skipMount: m.skipMount,
+            fileCount: m.fileCount,
+        });
+    }
+
+    for (const mod of modules) {
+        const { fileCount, disable, skipMount } = mod;
+        mod.statusKey = fileCount > 0
+            ? ((disable || skipMount) ? 'status_loaded' : 'status_active')
+            : (disable ? 'status_disabled' : (skipMount ? 'status_skipped' : 'status_inactive'));
+    }
+    return modules;
+}
+
+function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statusKey }) {
+    const isLoaded = fileCount > 0;
+    const syringeIcon = el('md-icon', { dataset: { icon: 'syringe' } });
+    syringeIcon.innerHTML = SYRINGE_SVG;
+    const filesChip = el('span', { class: 'files-chip md-chip', style: { display: fileCount > 0 ? '' : 'none' } },
+        syringeIcon,
+        el('span', { class: 'files-count-text' }, fileCount > 0 ? translate('modules_injected_files', { count: fileCount }) : '')
+    );
+
+    return el('div', { class: 'card module-card', dataset: { moduleId: modId } },
+        el('div', { class: 'module-header' },
+            el('div', { class: 'module-info' },
+                el('h3', {}, realName || modId),
+                el('div', { class: 'module-chips' },
+                    el('span', { class: `status-chip md-chip status-${statusKey.replace('status_', '')}` }, translate(statusKey)),
+                    filesChip
+                )
+            ),
+            el('label', { class: 'custom-switch' },
+                el('input', { type: 'checkbox', class: 'switch-input', 'aria-label': 'Toggle module', checked: !disable }),
+                el('span', { class: 'switch-track' },
+                    el('span', { class: 'switch-thumb' })
+                )
+            )
+        ),
+        el('div', { class: 'module-divider' }),
+        el('div', { class: 'module-extension' },
+            el('button', { class: `btn-skip-action ${skipMount ? 'unskip' : ''}` },
+                el('span', {}, translate(skipMount ? 'modules_unskip' : 'modules_skip'))
+            ),
+            el('button', { class: `btn-hot-action ${isLoaded ? 'unload' : ''}` },
+                el('span', {}, translate(isLoaded ? 'modules_hot_unload' : 'modules_hot_load'))
+            )
+        )
+    );
+}
+
+async function loadModules(readModuleInfo = readModules) {
     const listContainer = document.getElementById('modules-list');
     if (!listContainer) return;
     const renderId = ++currentRenderId;
 
     try {
-        const script = `
-            ${NM_BIN} rule list --json; echo "|||"
-            cd ${MOD_DIR}
-            for mod in *; do
-                [ ! -d "$mod" ] || [ "$mod" = "nomount" ] || [ ! -f "$mod/module.prop" ] && continue
-                has_injectable=0
-                for p in ${TARGET_PARTITIONS}; do [ -d "$mod/$p" ] && { [ -d "/$p" ] || [ -d "/system/$p" ]; } && has_injectable=1 && break; done
-                [ $has_injectable -eq 0 ] && continue
-                echo "$mod|$(grep "^name=" "$mod/module.prop" | head -n1 | cut -d= -f2-)|$([ -f "$mod/disable" ] && echo true || echo false)|$([ -f "$mod/skip_mount" ] && echo true || echo false)"
-            done
-        `;
-
-        const { stdout } = await exec(script);
-        const [jsonPart, modulesPart] = stdout.split('|||');
-        
-        const activeRules = JSON.parse(jsonPart?.trim() || "[]");
-        const lines = (modulesPart || '').split('\n').filter(Boolean);
-        
-        const ruleCountByMod = {};
-        activeRules.forEach(r => {
-            if (r?.real?.startsWith(MOD_DIR)) {
-                const parts = r.real.split('/');
-                if (parts[4] && parts[4] !== 'nomount') ruleCountByMod[parts[4]] = (ruleCountByMod[parts[4]] || 0) + 1;
-            }
-        });
-
-        const htmlArr = lines.map(line => {
-            const [modId, realName, disableStr, skipStr] = line.split('|');
-            const hasDisable = disableStr === 'true', hasSkipMount = skipStr === 'true';
-            const fileCount = ruleCountByMod[modId] || 0;
-            const isLoaded = fileCount > 0;
-            const statusKey = isLoaded ? (hasDisable ? 'status_loaded' : 'status_active') : (hasDisable ? 'status_disabled' : (hasSkipMount ? 'status_skipped' : 'status_inactive'));
-            return `
-                <div class="card module-card" data-module-id="${modId}">
-                    <div class="module-header">
-                        <div class="module-info">
-                            <h3>${realName || modId}</h3>
-                            <p>${translate('status_label')}: ${translate(statusKey)}</p>
-                            <p class="file-count"><span>${translate('modules_injected_files', { count: fileCount })}</span></p>
-                        </div>
-                        <label class="custom-switch" id="switch-${modId}">
-                            <input type="checkbox" class="switch-input" aria-label="Toggle module" ${!hasDisable ? 'checked' : ''}>
-                            <span class="switch-track">
-                                <span class="switch-thumb"></span>
-                            </span>
-                        </label>
-                    </div>
-                    <div class="module-divider"></div>
-                    <div class="module-extension">
-                        <button class="btn-hot-action ${isLoaded ? 'unload' : ''}" id="btn-hot-${modId}">
-                            <span>${translate(isLoaded ? 'modules_hot_unload' : 'modules_hot_load')}</span>
-                        </button>
-                    </div>
-                </div>
-            `;
-        });
-
-        if (renderId === currentRenderId) {
-            lines.length === 0 ? renderEmptyState(listContainer, '(._.)', translate('no_modules_found')) : listContainer.innerHTML = htmlArr.join('');
+        const moduleInfo = await readModuleInfo();
+        if (renderId !== currentRenderId) return;
+        moduleInfoCache = moduleInfo;
+        updateHomeStats();
+        if (moduleInfo.length === 0) {
+            renderEmptyState(listContainer, '(._.)', translate('no_modules_found'));
+            return;
         }
+        const frag = document.createDocumentFragment();
+        for (const mod of moduleInfo) frag.appendChild(buildModuleCard(mod));
+        listContainer.replaceChildren(frag);
     } catch (e) {
         renderTextState(listContainer, 'error-message', `Error: ${e.message}`);
     }
 }
 
+let initialModulesPromise;
+const readInitialModules = () => initialModulesPromise ||= readModules().catch(e => { initialModulesPromise = null; throw e; });
+readInitialModules();
+
 async function loadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
-    const script = `
-        cd "${modPath}" || exit 0
-        valid_dirs=""
-        for p in ${TARGET_PARTITIONS}; do [ -d "$p" ] && { [ -d "/$p" ] || [ -d "/system/$p" ]; } && valid_dirs="$valid_dirs $p"; done
-        [ -z "$valid_dirs" ] && exit 0
-        find -L $valid_dirs \\( -type d -o -type c -o -name ".replace" \\) -exec sh -c '
-            for f do
-                v="$f"
-                case "$v" in system/*)
-                    p="\${v#system/}"; p="\${p%%/*}"
-                    case "$p" in vendor|system_ext|product|odm|apex|oem|optics|prism|mi_ext|my_*) v="$p\${v#system/$p}" ;; esac
-                ;; esac
-                if [ -d "$f" ]; then
-                    getfattr -n trusted.overlay.opaque "$f" 2>/dev/null | grep -q "=\\"y\\"" && printf "/%s\\0" "$v"
-                elif [ "\${f##*/}" = ".replace" ]; then
-                    printf "/%s\\0" "\${v%/.replace}"
-                else
-                    printf "/%s\\0" "$v"
-                fi
-            done
-        ' _ {} + 2>/dev/null | xargs -0 -r ${NM_BIN} rule add --whiteout
-
-        find -L $valid_dirs  \\( -type f -o -type l \\) ! -name ".replace" -exec sh -c '
-            mod="$1"; shift
-            for f do
-                v="$f"
-                case "$v" in system/*)
-                    p="\${v#system/}"; p="\${p%%/*}"
-                    case "$p" in vendor|system_ext|product|odm|apex|oem|optics|prism|mi_ext|my_*) v="$p\${v#system/$p}" ;; esac
-                ;; esac
-                printf "/%s\\0%s/%s\\0" "$v" "$mod" "$f"
-            done
-        ' _ "${modPath}" {} + 2>/dev/null | xargs -0 -r ${NM_BIN} rule add
-    `;
-    try { await exec(script); } catch (e) { throw e; }
+    const { stderr } = await exec(`${NM_BIN} module load ${shellQuote(modPath)}`);
+    const m = (stderr || '').match(/nm_load_status=(\d+)/);
+    if (!m) throw new Error('load did not report status');
+    if (parseInt(m[1], 10) !== 0) throw new Error(stderr || `load failed (status ${m[1]})`);
 }
 
 async function unloadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
-    const script = `
-        cd "${modPath}" || exit 0
-        valid_dirs=""
-        for p in ${TARGET_PARTITIONS}; do [ -d "$p" ] && { [ -d "/$p" ] || [ -d "/system/$p" ]; } && valid_dirs="$valid_dirs $p"; done
-        [ -z "$valid_dirs" ] && exit 0
-        find -L $valid_dirs \\( -type f -o -type l -o -type c -o -type d \\) -exec sh -c '
-            for f do
-                v="$f"
-                case "$v" in system/*)
-                    p="\${v#system/}"; p="\${p%%/*}"
-                    case "$p" in vendor|system_ext|product|odm|apex|oem|optics|prism|mi_ext|my_*) v="$p\${v#system/$p}" ;; esac
-                ;; esac
-                if [ -d "$f" ]; then
-                    getfattr -n trusted.overlay.opaque "$f" 2>/dev/null | grep -q "=\\"y\\"" && printf "/%s\\0" "$v"
-                elif [ "\${f##*/}" = ".replace" ]; then
-                    printf "/%s\\0" "\${v%/.replace}"
-                else
-                    printf "/%s\\0" "$v"
-                fi
-            done
-        ' _ {} + 2>/dev/null | xargs -0 -r ${NM_BIN} rule del
-    `;
-    try { await exec(script); } catch (e) { throw e; }
+    const { stderr } = await exec(`${NM_BIN} module unload ${shellQuote(modPath)}`);
+    const m = (stderr || '').match(/nm_unload_status=(\d+)/);
+    if (!m) throw new Error('unload did not report status');
+    if (parseInt(m[1], 10) !== 0) throw new Error(stderr || `unload failed (status ${m[1]})`);
 }
 
 // Apps & Exclusions
-let allAppsCache = [], showSystemApps = false, appLoadingPromise = null, appListRenderIndex = 0,
+let allAppsCache = [], showSystemApps = localStorage.getItem('nm_show_system_apps') === 'true', appLoadingPromise = null, appListRenderIndex = 0,
     currentlyDisplayedApps = [], listObserver = null, filterTimeout, exclusionsLoadId = 0,
     isMultiSelectMode = false, selectedAppsMap = new Map();
 
 async function readExclusionsJson() {
     try {
         const { stdout } = await exec(`cat ${FILES.exclusions} 2>/dev/null || echo "[]"`);
-        const parsed = JSON.parse(stdout.trim());
+        return parseExclusionsJson(stdout);
+    } catch (e) { return []; }
+}
+
+function parseExclusionsJson(text) {
+    try {
+        const parsed = JSON.parse(text.trim());
         return Array.isArray(parsed) ? parsed : [];
     } catch (e) { return []; }
 }
@@ -555,48 +997,77 @@ async function writeExclusionsJson(dataArray) {
     return await exec(cmd);
 }
 
+function buildExclusionCard(uid, app) {
+    const label = app ? app.label : `UID: ${uid}`;
+    const pkg = app ? app.pkg : 'System/Unknown';
+    const userId = Math.floor(Number(uid) / 100000);
+    const deleteIcon = el('md-icon');
+    setIcon(deleteIcon, 'delete', 'outline');
+
+    return el('div', { class: 'card setting-item', dataset: { uid, label } },
+        el('div', { class: 'exclusion-app' },
+            el('img', { class: 'app-icon-img', src: `ksu://icon/${pkg}` }),
+            el('div', { class: 'setting-text' },
+                el('h3', {}, label, userId !== 0 ? [' ', el('span', { class: 'system-chip' }, `User ${userId}`)] : null),
+                el('p', {}, pkg)
+            )
+        ),
+        el('md-icon-button', { class: 'btn-delete', 'aria-label': 'Remove exclusion' }, deleteIcon)
+    );
+}
+
+const NM_STATE_SEP = '<<<NMSTATE>>>';
+let uiStatePromise = null;
+
+function readUiState() {
+    if (!uiStatePromise) {
+        const clear = () => { uiStatePromise = null; };
+        uiStatePromise = (async () => {
+            const { stdout } = await exec(
+                `${NM_BIN} uid list 2>/dev/null || echo "[]"; echo "${NM_STATE_SEP}"; ` +
+                `[ -f "${FILES.disable}" ] && echo yes || echo no; echo "${NM_STATE_SEP}"; ` +
+                `[ -f "${FILES.dump_rules}" ] && echo yes || echo no; echo "${NM_STATE_SEP}"; ` +
+                `${NM_BIN} uid block_isolated 2>/dev/null; echo "${NM_STATE_SEP}"; ` +
+                `cat "${FILES.exclusions}" 2>/dev/null || echo "[]"`);
+            const parts = stdout.split(NM_STATE_SEP);
+            return {
+                uids: parts[0].trim(),
+                safeMode: parts[1].trim() === 'yes',
+                dumpRules: parts[2].trim() === 'yes',
+                isolated: parts[3].trim(),
+                exclusions: parts.slice(4).join(NM_STATE_SEP).trim(),
+            };
+        })();
+        uiStatePromise.then(clear, clear);
+    }
+    return uiStatePromise;
+}
+
 async function loadExclusions() {
     const listContainer = document.getElementById('exclusions-list');
     if (!listContainer) return;
     const loadId = ++exclusionsLoadId;
 
     try {
-        const { stdout } = await exec(`${NM_BIN} uid list 2>/dev/null`);
+        const state = await readUiState();
         let blockedUids = [];
         try {
-            const parsed = JSON.parse(stdout.trim());
+            const parsed = JSON.parse(state.uids);
             if (Array.isArray(parsed)) blockedUids = parsed.map(String);
         } catch (e) { console.warn("No UIDs found or parse error"); }
 
-        const savedData = await readExclusionsJson();
+        const savedData = parseExclusionsJson(state.exclusions);
         const appsMap = new Map(savedData.map(app => [String(app.uid), app]));
-
-        const htmlArr = blockedUids.map(uid => {
-            const app = appsMap.get(uid);
-            const label = app ? app.label : `UID: ${uid}`;
-            const pkg = app ? app.pkg : 'System/Unknown';
-            const userId = Math.floor(Number(uid) / 100000);
-            const userBadge = userId !== 0 ? `<span class="system-chip">User ${userId}</span>` : '';
-            return `
-                <div class="card setting-item" data-uid="${uid}" data-label="${label}">
-                    <div class="exclusion-app">
-                        <img src="ksu://icon/${pkg}" class="app-icon-img" onerror="this.src='${APP_ICON_FALLBACK}'" />
-                        <div class="setting-text"><h3>${label} ${userBadge}</h3><p>${pkg}</p></div>
-                    </div>
-                    <md-icon-button class="btn-delete" aria-label="Remove exclusion">
-                        <md-icon data-icon="delete" data-icon-variant="outline" aria-hidden="true">
-                            <svg viewBox="0 -960 960 960" aria-hidden="true" style="width:100%; height:100%; fill:currentColor;">
-                                <path d="${ICON_PATHS['delete']}"/>
-                            </svg>
-                        </md-icon>
-                    </md-icon-button>
-                </div>
-            `;
-        });
 
         requestAnimationFrame(() => {
             if (loadId !== exclusionsLoadId) return;
-            blockedUids.length === 0 ? renderEmptyState(listContainer, '(._.)', translate('no_exclusions_yet')) : listContainer.innerHTML = htmlArr.join('');
+            if (blockedUids.length === 0) {
+                renderEmptyState(listContainer, '(._.)', translate('no_exclusions_yet'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            for (const uid of blockedUids) frag.appendChild(buildExclusionCard(uid, appsMap.get(uid)));
+            listContainer.replaceChildren(frag);
         });
     } catch (e) {
         renderTextState(listContainer, 'error-message', translate('error_loading_exclusions'));
@@ -613,8 +1084,10 @@ async function getRealUidEntries() {
     let userIds = [...usersOut.matchAll(/UserInfo\{(\d+):/g)].map(m => m[1]);
     if (userIds.length === 0) userIds = ['0'];
 
-    for (const userId of userIds) {
-        const { stdout } = await exec(`pm list packages -U --user ${userId} 2>/dev/null`);
+    const results = await Promise.all(userIds.map(userId =>
+        exec(`pm list packages -U --user ${userId} 2>/dev/null`)));
+    results.forEach(({ stdout }, i) => {
+        const userId = userIds[i];
         for (const line of stdout.split('\n')) {
             const m = line.match(/^package:(\S+)\s+uid:(\d+)/);
             if (!m) continue;
@@ -622,33 +1095,30 @@ async function getRealUidEntries() {
             if (!entries.has(pkgName)) entries.set(pkgName, []);
             entries.get(pkgName).push({ uid, userId });
         }
-    }
+    });
     return entries;
 }
 
-async function ensureAppsCache(force = false) {
-    if (!force && allAppsCache.length > 0) return;
+const NM_APPS_CACHE_TTL = 300000;
 
-    if (!force) {
-        try {
-            const cachedApps = localStorage.getItem('nm_apps_cache');
-            if (cachedApps) {
-                allAppsCache = JSON.parse(cachedApps);
-                return;
-            }
-        } catch (e) {
-            console.warn("Failed to load apps from LocalStorage, fetching fresh data...", e);
-        }
+function readAppsCache() {
+    try {
+        const raw = localStorage.getItem('nm_apps_cache');
+        if (!raw) return null;
+        const apps = JSON.parse(raw);
+        if (!Array.isArray(apps)) return null;
+        const ts = parseInt(localStorage.getItem('nm_apps_cache_ts') || '0', 10) || 0;
+        return { apps, fresh: Date.now() - ts < NM_APPS_CACHE_TTL };
+    } catch (e) {
+        console.warn("Failed to load apps from LocalStorage", e);
+        return null;
     }
+}
 
-    if (appLoadingPromise) {
-        await appLoadingPromise;
-        if (!force || allAppsCache.length > 0) return;
-    }
-
+function refreshAppsCache() {
+    if (appLoadingPromise) return appLoadingPromise;
     appLoadingPromise = (async () => {
         try {
-            if (force) allAppsCache = [];
             let ksuWait = 10;
             while ((typeof ksu === 'undefined' || !ksu.listPackages) && ksuWait > 0) {
                 await delay(200); ksuWait--;
@@ -704,12 +1174,26 @@ async function ensureAppsCache(force = false) {
 
             try {
                 localStorage.setItem('nm_apps_cache', JSON.stringify(allAppsCache));
+                localStorage.setItem('nm_apps_cache_ts', String(Date.now()));
             } catch (e) {
                 console.warn("Failed to save apps cache to LocalStorage. Data might be too large.", e);
             }
+            
+            setTimeout(() => {
+                for (const app of allAppsCache.slice(0, 50)) {
+                    const img = new Image();
+                    img.decoding = 'async';
+                    img.src = `ksu://icon/${app.packageName}`;
+                }
+            }, 100);
 
+            renderAppsIfOpen();
         } catch (e) {
             console.error("Error in ensureAppsCache:", e);
+            if (!allAppsCache.length) {
+                const fb = readAppsCache();
+                if (fb) allAppsCache = fb.apps;
+            }
         } finally { 
             appLoadingPromise = null; 
         }
@@ -717,7 +1201,35 @@ async function ensureAppsCache(force = false) {
     return appLoadingPromise;
 }
 
-function closeAppSelector() {
+async function ensureAppsCache(force = false) {
+    if (!force && allAppsCache.length > 0) return;
+
+    if (!force) {
+        const cached = readAppsCache();
+        if (cached) {
+            allAppsCache = cached.apps;
+            if (cached.fresh) return;
+            refreshAppsCache();
+            return;
+        }
+    }
+
+    if (appLoadingPromise) {
+        await appLoadingPromise;
+        if (!force || allAppsCache.length > 0) return;
+    }
+
+    await refreshAppsCache();
+}
+
+function renderAppsIfOpen() {
+    const modal = document.getElementById('app-selector-modal');
+    if (!modal?.classList.contains('active')) return;
+    const search = document.getElementById('app-search-input');
+    renderFilteredApps(search ? search.value : '');
+}
+
+function closeAppSelector(fromHistory = false) {
     const modal = document.getElementById('app-selector-modal');
     const content = modal?.querySelector('.modal-content');
     modal?.classList.remove('active');
@@ -725,13 +1237,13 @@ function closeAppSelector() {
     content?.style.removeProperty('--app-selector-top');
     content?.style.removeProperty('--app-selector-height');
     if (listObserver) listObserver.disconnect();
+    if (!fromHistory && nmHistory.level >= 2) history.back();
 }
 
 function openAppSelector() {
     const modal = document.getElementById('app-selector-modal'), 
           container = document.getElementById('app-list-container'), 
           searchInput = document.getElementById('app-search-input');
-          
     const switchWrapper = document.getElementById('switch-system-apps');
     const sysSwitch = switchWrapper ? (switchWrapper.tagName === 'INPUT' ? switchWrapper : switchWrapper.querySelector('input')) : null;
     if (!modal) return;
@@ -742,42 +1254,60 @@ function openAppSelector() {
     content.style.setProperty('--app-selector-height', `${Math.round(viewportHeight * 0.9)}px`);
     content.classList.add('viewport-locked');
     modal.classList.add('active');
+
+    if (nmHistory.level < 2) nmPush({ level: 2 });
     if (listObserver) listObserver.disconnect();
     document.getElementById('filter-menu').classList.remove('active'); 
     searchInput.value = '';
     if (sysSwitch) sysSwitch.checked = showSystemApps;
 
-    document.getElementById('btn-close-modal').onclick = () => { 
-        closeAppSelector();
+    listObserver = new IntersectionObserver((entries) => {
+        if (entries[0].isIntersecting) renderNextAppBatch();
+    }, { root: container, rootMargin: '400px' });
+
+    const bindHandlers = () => {
+        searchInput.oninput = (e) => filterAndRender(e.target.value);
+        document.getElementById('btn-filter-toggle').onclick = () => document.getElementById('filter-menu').classList.toggle('active');
+        if (sysSwitch) sysSwitch.onchange = (e) => { 
+            showSystemApps = e.target.checked;
+            localStorage.setItem('nm_show_system_apps', showSystemApps);
+            filterAndRender(searchInput.value);
+        };
     };
 
-    container.innerHTML = `<div class="loading-spinner">${translate('loading') || 'Loading apps...'}</div>`;
-    listObserver = new IntersectionObserver((entries) => { 
-        if (entries[0].isIntersecting) renderNextAppBatch(); 
-    }, { root: container, rootMargin: '200px' });
+    if (allAppsCache.length > 0) {
+        renderFilteredApps('');
+        bindHandlers();
+        return;
+    }
 
+    container.replaceChildren(el('div', { class: 'loading-spinner' }, translate('loading') || 'Loading apps...'));
     setTimeout(async () => {
         try {
             await ensureAppsCache();
-            filterAndRender();
-            searchInput.oninput = (e) => filterAndRender(e.target.value);
-            document.getElementById('btn-filter-toggle').onclick = () => document.getElementById('filter-menu').classList.toggle('active');
-            if (sysSwitch) sysSwitch.onchange = (e) => { showSystemApps = e.target.checked; filterAndRender(searchInput.value); };
+            renderFilteredApps('');
+            bindHandlers();
         } catch (e) { 
             renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
         }
     }, 250);
 }
 
+function renderFilteredApps(searchTerm = '') {
+    const container = document.getElementById('app-list-container');
+    const term = searchTerm.toLowerCase();
+    currentlyDisplayedApps = allAppsCache.filter(app => app._search.includes(term) && (showSystemApps || !app.isSystem));
+    container.replaceChildren();
+    container.scrollTop = 0;
+    appListRenderIndex = 0;
+    renderNextAppBatch();
+}
+
 function filterAndRender(searchTerm = '') {
     return new Promise(resolve => {
         clearTimeout(filterTimeout);
         filterTimeout = setTimeout(() => {
-            const term = searchTerm.toLowerCase();
-            currentlyDisplayedApps = allAppsCache.filter(app => app._search.includes(term) && (showSystemApps || !app.isSystem));
-            document.getElementById('app-list-container').replaceChildren();
-            appListRenderIndex = 0;
-            renderNextAppBatch();
+            renderFilteredApps(searchTerm);
             resolve();
         }, 200);
     });
@@ -785,7 +1315,7 @@ function filterAndRender(searchTerm = '') {
 
 function renderNextAppBatch() {
     const container = document.getElementById('app-list-container');
-    const batch = currentlyDisplayedApps.slice(appListRenderIndex, appListRenderIndex + 50);
+    const batch = currentlyDisplayedApps.slice(appListRenderIndex, appListRenderIndex + 25);
 
     if (batch.length === 0) {
         if (listObserver) listObserver.disconnect();
@@ -793,21 +1323,33 @@ function renderNextAppBatch() {
         return;
     }
 
-    const htmlStr = batch.map(app => {
-        const isSel = selectedAppsMap.has(app.uid) ? 'selected' : '';
-        return `
-        <div class="app-item segment-card ${isSel}" data-uid="${app.uid}" data-label="${app.appLabel}" data-pkg="${app.packageName}">
-            <img src="ksu://icon/${app.packageName}" class="app-icon-img" loading="lazy" onerror="this.src='${APP_ICON_FALLBACK}'" />
-            <div class="app-details"><div class="app-name">${app.appLabel}</div><div class="app-pkg">${app.packageName}</div></div>
-            <div class="app-meta"><div class="uid-label">UID: ${app.uid}</div>${app.isSystem ? '<span class="system-chip">SYS</span>' : ''}${app.isClone ? `<span class="system-chip">User ${app.userId}</span>` : ''}</div>
-        </div>
-        `;
-    }).join('');
-
-    container.insertAdjacentHTML('beforeend', htmlStr);
+    const frag = document.createDocumentFragment();
+    for (const app of batch) {
+        const meta = el('div', { class: 'app-meta' },
+            el('div', { class: 'uid-label' }, `UID: ${app.uid}`),
+            app.isSystem ? el('span', { class: 'system-chip' }, 'SYS') : null,
+            app.isClone ? el('span', { class: 'system-chip' }, `User ${app.userId}`) : null
+        );
+        frag.appendChild(el('div', {
+            class: `app-item segment-card${selectedAppsMap.has(app.uid) ? ' selected' : ''}`,
+            dataset: { uid: String(app.uid), label: app.appLabel, pkg: app.packageName },
+        },
+            el('img', { class: 'app-icon-img', src: `ksu://icon/${app.packageName}`, loading: 'lazy', decoding: 'async', fetchpriority: 'low' }),
+            el('div', { class: 'app-details' }, el('div', { class: 'app-name' }, app.appLabel), el('div', { class: 'app-pkg' }, app.packageName)),
+            meta
+        ));
+    }
+    const last = frag.lastChild;
+    container.appendChild(frag);
     appListRenderIndex += batch.length;
-    const lastEl = container.lastElementChild;
-    if (lastEl && listObserver) listObserver.observe(lastEl);
+    if (listObserver && last) listObserver.observe(last);
+
+    const nextBatch = currentlyDisplayedApps.slice(appListRenderIndex, appListRenderIndex + 25);
+    for (const app of nextBatch) {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = `ksu://icon/${app.packageName}`;
+    }
 }
 
 async function removeExclusion(uid, name, domItem) {
@@ -852,42 +1394,287 @@ async function addExclusion(uid, label, pkg) {
 }
 
 // Options
-async function loadOptions() {
-    const swSafe = document.querySelector('#setting-safemode input'),
-          swIso = document.querySelector('#setting-isolated input'),
-          swIsoCard = document.getElementById('setting-isolated-card'),
-          btnClear = document.getElementById('btn-clear-rules');
+const setDumpNowVisible = on => {
+    const btn = document.getElementById('btn-dump-now');
+    if (btn) btn.style.display = on ? '' : 'none';
+};
 
-    if (swSafe) {
-        swSafe.checked = (await exec(`[ -f ${FILES.disable} ] && echo yes`)).stdout.includes('yes');
-        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm ${FILES.disable}`);
+let optionsInitialized = false;
+async function loadOptions() {
+    if (!optionsInitialized) initOptionsUI();
+
+    const swSafe = document.querySelector('#setting-safemode input');
+    const swDumpRules = document.querySelector('#setting-dumprule input');
+    const swIso = document.querySelector('#setting-isolated input');
+    const swIsoCard = document.getElementById('setting-isolated-card');
+
+    const state = await readUiState();
+
+    if (swSafe)
+        swSafe.checked = state.safeMode;
+
+    if (swDumpRules) {
+        swDumpRules.checked = state.dumpRules;
+        setDumpNowVisible(state.dumpRules);
     }
 
     if (swIso && swIsoCard) {
-        const isoCheck = await exec(`${NM_BIN} uid block_isolated`);
-        const out = isoCheck.stdout.trim();
-        if (isoCheck.errno === 0 && (out === '1' || out === '0')) {
+        const safeModeCard = document.getElementById('setting-safemode').closest('.segment-card');
+        const out = state.isolated;
+
+        if (out === '1' || out === '0') {
             swIsoCard.style.display = '';
+            if (safeModeCard) {
+                safeModeCard.style.borderStartStartRadius = '';
+                safeModeCard.style.borderStartEndRadius = '';
+            }
             swIso.checked = (out === '1');
-            swIso.onchange = async (e) => {
-                const isChecked = e.target.checked;
-                swIsoCard.dataset.busy = 'true';
-                await exec(`${NM_BIN} uid block_isolated ${isChecked ? 'on' : 'off'}`);
-                await exec(isChecked ? `touch ${FILES.isolated}` : `rm ${FILES.isolated}`);
-                delete swIsoCard.dataset.busy;
-            };
+        } else {
+            if (safeModeCard) {
+                safeModeCard.style.borderStartStartRadius = 'var(--nm-segment-outer-corner)';
+                safeModeCard.style.borderStartEndRadius = 'var(--nm-segment-outer-corner)';
+            }
         }
     }
+}
 
-    if (btnClear) {
-        btnClear.onclick = async () => {
+function initOptionsUI() {
+    optionsInitialized = true;
+    renderThemePicker();
+
+    const swMat = document.querySelector('#setting-material input');
+    const customColCard = document.getElementById('custom-color-card');
+    const colorIndicator = document.getElementById('custom-color-indicator');
+    const dialogPresets = document.getElementById('dialog-color-presets');
+    const dialogAdv = document.getElementById('dialog-adv-color');
+
+    if (swMat && customColCard && colorIndicator) {
+        const matCard = swMat.closest('.segment-card');
+        const updateAppearanceCards = () => {
+            customColCard.style.display = isMaterial ? 'none' : ''; 
+            if (matCard) {
+                matCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+                matCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+            }
+        };
+
+        swMat.checked = isMaterial;
+        colorIndicator.style.backgroundColor = customColor;
+        updateAppearanceCards();
+
+        swMat.onchange = (e) => {
+            isMaterial = e.target.checked;
+            if (isMaterial) { _nmSeed = null; _nmSeedSource = null; }
+            localStorage.setItem('nm_material', isMaterial);
+            updateAppearanceCards();
+            applyAppearance();
+            syncThemeToDisk();
+        };
+
+        let originalColor = customColor;
+        let isAdvOpen = false;
+
+        const renderPresets = () => {
+            const grid = document.getElementById('color-presets-grid');
+            grid.replaceChildren();
+            const PALETTE = ['#ba1a1a', '#e86d28', '#d6b007', '#4c6b1f', '#006874', '#0061a4', '#3f5aa6', '#9a25ae'];
+            PALETTE.forEach(c => {
+                const btn = document.createElement('div');
+                btn.className = `preset-swatch ${c === customColor ? 'selected' : ''}`;
+                btn.style.backgroundColor = c;
+                btn.onclick = () => {
+                    customColor = c;
+                    originalColor = c;
+                    localStorage.setItem('nm_custom_color', customColor);
+                    applyAppearance();
+                    renderPresets();
+                    colorIndicator.style.backgroundColor = customColor;
+                    syncThemeToDisk();
+                };
+                grid.appendChild(btn);
+            });
+        };
+
+        const initAdvancedPicker = () => {
+            const { h, s, l } = hexToHSL(customColor);
+            const hInp = document.getElementById('adv-slider-h'),
+                  sInp = document.getElementById('adv-slider-s'),
+                  lInp = document.getElementById('adv-slider-l');
+            const preview = document.getElementById('adv-color-preview');
+            const hexInp = document.getElementById('adv-hex-input');
+
+            hInp.value = h;
+            sInp.value = s;
+            lInp.value = l;
+
+            let isTypingHex = false;
+            const updateLive = () => {
+                const hex = hslToHex(hInp.value, sInp.value, lInp.value);
+                preview.style.backgroundColor = hex;
+                customColor = hex; 
+                applyAppearance();
+                if (!isTypingHex && hexInp)
+                    hexInp.value = hex.substring(1).toUpperCase();
+            };
+
+            hInp.oninput = updateLive;
+            sInp.oninput = updateLive;
+            lInp.oninput = updateLive;
+            
+            // Hex Input Logic
+            if (hexInp) {
+                hexInp.oninput = (e) => {
+                    isTypingHex = true;
+                    let val = e.target.value.replace(/[^0-9A-Fa-f]/g, '');
+                    let parsedHex = null;
+                    if (val.length === 6)
+                        parsedHex = '#' + val;
+                    else if (val.length === 3)
+                        parsedHex = '#' + val[0] + val[0] + val[1] + val[1] + val[2] + val[2];
+
+                    if (parsedHex) {
+                        const newHsl = hexToHSL(parsedHex);
+                        hInp.value = newHsl.h;
+                        sInp.value = newHsl.s;
+                        lInp.value = newHsl.l;
+                        preview.style.backgroundColor = parsedHex;
+                        customColor = parsedHex;
+                        applyAppearance();
+                    }
+                    isTypingHex = false;
+                };
+
+                hexInp.onblur = () => {
+                    let val = hexInp.value.replace(/[^0-9A-Fa-f]/g, '');
+                    if (val.length === 3)
+                        val = val[0] + val[0] + val[1] + val[1] + val[2] + val[2];
+                    if (val.length !== 6) {
+                        val = customColor.substring(1);
+                    }
+                    hexInp.value = val.toUpperCase();
+                };
+            }
+
+            updateLive();
+        };
+        customColCard.onclick = () => {
+            originalColor = customColor;
+            history.pushState({ dialog: 'colorPresets' }, '');
+            dialogPresets.classList.add('show');
+            renderPresets();
+        };
+
+
+        nmDialogClosers.presets = () => { dialogPresets.classList.remove('show'); };
+        nmDialogClosers.advanced = () => {
+            if (!isAdvOpen) return;
+            dialogAdv.classList.remove('show');
+            isAdvOpen = false;
+            customColor = originalColor;
+            applyAppearance();
+            renderPresets();
+        };
+
+        customColCard.onclick = () => {
+            originalColor = customColor;
+            nmPush({ level: 1, dialog: 'colorPresets' });
+            dialogPresets.classList.add('show');
+            renderPresets();
+        };
+
+        document.getElementById('btn-color-presets-close').onclick = () => history.back();
+        document.getElementById('btn-adv-color-open').onclick = () => {
+            isAdvOpen = true;
+            nmPush({ level: 1, dialog: 'advancedColor' });
+            dialogAdv.classList.add('show');
+            initAdvancedPicker();
+        };
+        document.getElementById('btn-adv-color-cancel').onclick = () => history.back();
+        document.getElementById('btn-adv-color-accept').onclick = () => {
+            originalColor = customColor;
+            localStorage.setItem('nm_custom_color', customColor);
+            colorIndicator.style.backgroundColor = customColor;
+            history.back();
+            syncThemeToDisk();
+        };
+    }
+
+    const swSafe = document.querySelector('#setting-safemode input');
+    const swDumpRules = document.querySelector('#setting-dumprule input');
+    const swIso = document.querySelector('#setting-isolated input');
+    const swIsoCard = document.getElementById('setting-isolated-card');
+    const btnDumpNow = document.getElementById('btn-dump-now');
+    const btnClearRules = document.getElementById('btn-clear-rules-only');
+    const btnClearUids = document.getElementById('btn-clear-uids-only');
+    const btnClearAll = document.getElementById('btn-clear-all');
+
+    if (swSafe)
+        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm ${FILES.disable}`);
+
+    if (swDumpRules)
+        swDumpRules.onchange = async e => {
+            const on = e.target.checked;
+            await exec(on ? `touch ${FILES.dump_rules}` : `rm ${FILES.dump_rules}`);
+            setDumpNowVisible(on);
+        };
+
+    if (btnDumpNow) {
+        btnDumpNow.onclick = async () => {
+            btnDumpNow.disabled = true;
+            try {
+                const r = await exec(`sh -c 'MODDIR=${MOD_DIR}/nomount; . "$MODDIR/common.sh"; dump_all_rules_logcat by webui'`);
+                if (r.errno !== 0) throw new Error(r.stderr || 'dump failed');
+                showToast(translate('dump_done'));
+            } catch { showToast(translate('dump_failed')); }
+            btnDumpNow.disabled = false;
+        };
+    }
+
+    if (swIso && swIsoCard) {
+        swIso.onchange = async (e) => {
+            const isChecked = e.target.checked;
+            swIsoCard.dataset.busy = 'true';
+            await exec(`${NM_BIN} uid block_isolated ${isChecked ? 'on' : 'off'}`);
+            await exec(isChecked ? `touch ${FILES.isolated}` : `rm ${FILES.isolated}`);
+            delete swIsoCard.dataset.busy;
+        };
+    }
+
+    if (btnClearRules) {
+        btnClearRules.onclick = async () => {
             showToast(translate('clear_rules_toast'));
+            try {
+                const clearResult = await exec(`${NM_BIN} rule clear`);
+                if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
+                showToast(translate('clear_rules_done'));
+                loadModules();
+            } catch { showToast(translate('save_failed') || "Failed"); }
+        };
+    }
+
+    if (btnClearUids) {
+        btnClearUids.onclick = async () => {
+            showToast(translate('clear_uids_toast'));
+            try {
+                const persistResult = await writeExclusionsJson([]); 
+                if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
+                const clearResult = await exec(`${NM_BIN} uid clear`);
+                if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime UIDs');
+                showToast(translate('clear_uids_done'));
+                loadExclusions();
+            } catch { showToast(translate('save_failed') || "Failed"); }
+        };
+    }
+
+    if (btnClearAll) {
+        btnClearAll.onclick = async () => {
+            showToast(translate('clear_all_toast'));
             try {
                 const persistResult = await writeExclusionsJson([]); 
                 if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
                 const clearResult = await exec(`${NM_BIN} clear all`);
                 if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
-                showToast(translate('clear_rules_done'));
+                showToast(translate('clear_all_done'));
                 loadModules();
                 loadExclusions();
             } catch { showToast(translate('save_failed')); }
@@ -968,19 +1755,74 @@ async function refreshCurrentView() {
     else if (id === 'view-options') await loadOptions();
 }
 
+let nmUidModalResolver = null;
+let nmUidModalPendingValue = null;
+
+function closeUidModalFromHistory() {
+    const modal = document.getElementById('uid-input-modal');
+    if (!modal?.classList.contains('active')) return;
+    modal.classList.remove('active');
+    document.getElementById('manual-uid-input')?.blur();
+    const resolve = nmUidModalResolver;
+    const value = nmUidModalPendingValue;
+    nmUidModalResolver = null;
+    nmUidModalPendingValue = null;
+    resolve?.(value);
+}
+
+function getManualUid() {
+    return new Promise(resolve => {
+        nmUidModalResolver = resolve;
+        nmUidModalPendingValue = null;
+        const modalDialog = document.getElementById('uid-input-modal');
+        const input = document.getElementById('manual-uid-input');
+        const btnCancel = document.getElementById('btn-cancel-uid');
+        const btnAdd = document.getElementById('btn-confirm-uid');
+        modalDialog.classList.add('active');
+        input.value = '';
+        setTimeout(() => input.focus(), 150);
+        nmPush({ level: 3 });
+        btnCancel.onclick = () => history.back();
+        btnAdd.onclick = () => { nmUidModalPendingValue = input.value; history.back(); };
+        modalDialog.onclick = (e) => { if (e.target === modalDialog) history.back(); };
+    });
+}
+
 function initDelegationAndAttach() {
+    const handleIconError = (e) => {
+        const img = e.target;
+        if (!(img instanceof HTMLImageElement) || img.dataset.iconFallback) return;
+        img.dataset.iconFallback = '1';
+        img.src = APP_ICON_FALLBACK;
+    };
+    document.getElementById('app-list-container')?.addEventListener('error', handleIconError, true);
+    document.getElementById('exclusions-list')?.addEventListener('error', handleIconError, true);
+
     const updateModuleCardDOM = async (card, modId) => {
-        const { stdout } = await exec(`${NM_BIN} rule list --json 2>/dev/null`);
-        const activeRules = JSON.parse(stdout.trim() || "[]");
-        let newFileCount = 0;
-        activeRules.forEach(r => { if (r?.real?.startsWith(`${MOD_DIR}/${modId}/`)) newFileCount++; });
+        const mod = (await readModules([modId])).find(m => m.modId === modId);
+        const newFileCount = mod?.fileCount ?? 0;
+        const statusKey = mod?.statusKey ?? 'status_inactive';
         const nowLoaded = newFileCount > 0;
-        const toggleChecked = card.querySelector('.switch-input').checked;
-        const statusKey = nowLoaded ? (toggleChecked ? 'status_loaded' : 'status_active') : (toggleChecked ? 'status_inactive' : 'status_disabled');
-        card.querySelector('.file-count span').textContent = translate('modules_injected_files', { count: newFileCount });
-        card.querySelector('.module-info p').textContent = `${translate('status_label')}: ${translate(statusKey)}`;
+
+        const cached = moduleInfoCache.find(m => m.modId === modId);
+        if (cached) { cached.fileCount = newFileCount; cached.statusKey = statusKey; }
+
+        const filesChip = card.querySelector('.files-chip');
+        if (newFileCount > 0) {
+            filesChip.style.display = '';
+            card.querySelector('.files-count-text').textContent = translate('modules_injected_files', { count: newFileCount });
+        } else {
+            filesChip.style.display = 'none';
+        }
+
+        const statusChip = card.querySelector('.status-chip');
+        statusChip.textContent = translate(statusKey);
+        statusChip.className = `status-chip md-chip status-${statusKey.replace('status_', '')}`;
+
         const hotBtn = card.querySelector('.btn-hot-action');
         const btnSpan = hotBtn.querySelector('span');
+
+        updateHomeStats();
 
         if (nowLoaded) {
             hotBtn.classList.add('unload');
@@ -991,38 +1833,34 @@ function initDelegationAndAttach() {
         }
     };
 
-    document.getElementById('modules-list')?.addEventListener('change', (e) => {
+    document.getElementById('modules-list')?.addEventListener('change', async (e) => {
         const toggle = e.target.closest('.switch-input');
-        if (toggle) {
-            const labelContainer = toggle.closest('.custom-switch');
-            if (labelContainer.dataset.busy) {
-                e.preventDefault();
-                return;
-            }
-            const card = toggle.closest('.module-card');
-            const modId = card.dataset.moduleId;
-            labelContainer.dataset.busy = 'true';
-            labelContainer.classList.add('switch-busy');
-            const isChecked = toggle.checked;
+        if (!toggle) return;
+        const labelContainer = toggle.closest('.custom-switch');
+        if (labelContainer.dataset.busy) {
+            e.preventDefault();
+            return;
+        }
+        const card = toggle.closest('.module-card');
+        const modId = card.dataset.moduleId;
+        labelContainer.dataset.busy = 'true';
+        labelContainer.classList.add('switch-busy');
+        const isChecked = toggle.checked;
 
-            setTimeout(async () => {
-                try {
-                    if (isChecked) { await exec(`rm ${MOD_DIR}/${modId}/disable`); await loadModule(modId); }
-                    else { await unloadModule(modId); await exec(`touch ${MOD_DIR}/${modId}/disable`); }
-                    await updateModuleCardDOM(card, modId);
-                } catch (err) {
-                    showToast(`Error: ${err.message}`);
-                    toggle.checked = !isChecked;
-                } finally {
-                    labelContainer.classList.remove('switch-busy');
-                    delete labelContainer.dataset.busy;
-                    loadHome();
-                }
-            }, 0);
+        try {
+            if (isChecked) { await exec(`rm -f ${shellQuote(`${MOD_DIR}/${modId}/disable`)}`); await loadModule(modId); }
+            else { await unloadModule(modId); await exec(`touch ${shellQuote(`${MOD_DIR}/${modId}/disable`)}`); }
+            await updateModuleCardDOM(card, modId);
+        } catch (err) {
+            showToast(`Error: ${err.message}`);
+            toggle.checked = !isChecked;
+        } finally {
+            labelContainer.classList.remove('switch-busy');
+            delete labelContainer.dataset.busy;
         }
     });
 
-    document.getElementById('modules-list')?.addEventListener('click', (e) => {
+    document.getElementById('modules-list')?.addEventListener('click', async (e) => {
         const hotBtn = e.target.closest('.btn-hot-action');
         if (hotBtn && !hotBtn.disabled) {
             hotBtn.disabled = true;
@@ -1033,22 +1871,41 @@ function initDelegationAndAttach() {
             const originalText = btnSpan.textContent;
             btnSpan.textContent = translate('loading') || '...';
 
-            setTimeout(async () => {
-                try {
-                    isLoaded ? await unloadModule(modId) : await loadModule(modId);
-                    await updateModuleCardDOM(card, modId);
-                }
-                catch (err) {
-                    showToast(`Error: ${err.message}`);
-                    btnSpan.textContent = originalText;
-                }
-                finally {
-                    hotBtn.disabled = false;
-                    loadHome();
-                }
-            }, 0);
+            try {
+                isLoaded ? await unloadModule(modId) : await loadModule(modId);
+                await updateModuleCardDOM(card, modId);
+            }
+            catch (err) {
+                showToast(`Error: ${err.message}`);
+                btnSpan.textContent = originalText;
+            }
+            finally {
+                hotBtn.disabled = false;
+            }
         }
     });
+
+    document.getElementById('modules-list')?.addEventListener('click', async (e) => {
+    const skipBtn = e.target.closest('.btn-skip-action');
+    if (skipBtn && !skipBtn.disabled) {
+        skipBtn.disabled = true;
+        const card = skipBtn.closest('.module-card');
+        const modId = card.dataset.moduleId;
+        const wasSkipped = skipBtn.classList.contains('unskip');
+        const skipFile = `${MOD_DIR}/${modId}/skip_mount`;
+
+        try {
+            await exec(wasSkipped ? `rm -f ${shellQuote(skipFile)}` : `touch ${shellQuote(skipFile)}`);
+            skipBtn.classList.toggle('unskip', !wasSkipped);
+            skipBtn.querySelector('span').textContent = translate(!wasSkipped ? 'modules_unskip' : 'modules_skip');
+            await updateModuleCardDOM(card, modId);
+        } catch (err) {
+            showToast(`Error: ${err.message}`);
+        } finally {
+            skipBtn.disabled = false;
+        }
+    }
+});
 
     document.getElementById('exclusions-list')?.addEventListener('click', (e) => {
         const delBtn = e.target.closest('.btn-delete');
@@ -1058,14 +1915,12 @@ function initDelegationAndAttach() {
             const label = item.dataset.label;
             item.style.opacity = '0.5';
             item.style.pointerEvents = 'none';
-            setTimeout(() => {
-                removeExclusion(uid, label, item);
-            }, 0);
+            removeExclusion(uid, label, item);
         }
     });
 
     let pressTimer, touchMoved = false;
-    const exitMultiSelectMode = () => {
+    const exitMultiSelectMode = window.exitMultiSelectMode = () => {
         isMultiSelectMode = false;
         selectedAppsMap.clear();
         document.querySelectorAll('.app-item.selected').forEach(el => el.classList.remove('selected'));
@@ -1155,26 +2010,6 @@ function initDelegationAndAttach() {
                 await loadExclusions();
             }
         } else {
-            const getManualUid = () => new Promise(resolve => {
-                const modalDialog = document.getElementById('uid-input-modal');
-                const input = document.getElementById('manual-uid-input');
-                const btnCancel = document.getElementById('btn-cancel-uid');
-                const btnAdd = document.getElementById('btn-confirm-uid');
-                modalDialog.classList.add('active');
-                input.value = '';
-                setTimeout(() => input.focus(), 150);
-                const cleanup = () => {
-                    modalDialog.classList.remove('active');
-                    input.blur();
-                    btnCancel.onclick = null;
-                    btnAdd.onclick = null;
-                    modalDialog.onclick = null;
-                };
-                btnCancel.onclick = () => { cleanup(); resolve(null); };
-                btnAdd.onclick = () => { cleanup(); resolve(input.value); };
-                modalDialog.onclick = (e) => {  if (e.target === modalDialog) { cleanup(); resolve(null); }  };
-            });
-
             const manualUid = await getManualUid();
             if (manualUid && /^\d+$/.test(manualUid.trim())) {
                 closeAppSelector();
@@ -1191,7 +2026,9 @@ function initDelegationAndAttach() {
             exitMultiSelectMode();
         }
     });
+
     document.getElementById('btn-close-modal')?.addEventListener('click', () => {
+        closeAppSelector();
         exitMultiSelectMode();
     });
 
@@ -1204,7 +2041,9 @@ function initDelegationAndAttach() {
     });
 
     attachPullToRefresh('#app-list-container', '#app-modal-refresh-indicator', 70, async () => {
-        document.getElementById('app-list-container').innerHTML = `<div class="loading-spinner">${translate('loading') || 'Refreshing...'}</div>`;
+        document.getElementById('app-list-container').replaceChildren(
+            el('div', { class: 'loading-spinner' }, translate('loading') || 'Refreshing...')
+        );
         await ensureAppsCache(true);
         await filterAndRender(document.getElementById('app-search-input')?.value || '');
     });
@@ -1230,22 +2069,22 @@ function initScrollListener() {
 document.addEventListener('DOMContentLoaded', async () => {
     await setAppLocale((localStorage.getItem('nm_locale') || navigator.language || 'en').split('-')[0], false);
     applyIcons();
-    syncSystemBarTheme();
     initNavigation();
     initDelegationAndAttach();
     initScrollListener();
     updateTopAppBar();
     viewLoadState['view-home'] = true;
-    loadHome();
+    loadHome(readInitialModules);
+    restoreThemeFromDisk();
     document.body.classList.remove('loading');
     if ('requestIdleCallback' in window) {
-        requestIdleCallback(() => ensureAppsCache(true));
+        requestIdleCallback(() => ensureAppsCache());
     } else {
-        setTimeout(() => ensureAppsCache(true), 200);
+        setTimeout(() => ensureAppsCache(), 200);
     }
 
     try {
-        if (!viewLoadState['view-modules']) loadModules();
+        if (!viewLoadState['view-modules']) loadModules(readInitialModules);
         if (!viewLoadState['view-exclusions']) loadExclusions();
         if (!viewLoadState['view-options']) loadOptions();
     } catch {}

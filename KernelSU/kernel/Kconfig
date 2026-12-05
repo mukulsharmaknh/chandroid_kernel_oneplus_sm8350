@@ -34,7 +34,7 @@ config KSU_TOOLKIT_SUPPORT
 config KSU_FULL_NAME_FORMAT
       string "KernelSU full name format"
       depends on KSU
-      default "%TAG_NAME%-%COMMIT_SHA%@%REPO_NAME%"
+      default "%TAG_NAME%-%COMMIT_SHA%"
       help
         Change the build time full name format.
         It is displayed in KernelSU manager under "Version".
@@ -244,55 +244,13 @@ config KSU_SUSFS_SUS_MAP
         - It may not be able to evade detections by apps that implement a good injection detection.
         - Effective only on zygote spawned umounted user app process >= 10000.
 
-config KSU_SUSFS_HAS_MAGIC_MOUNT
-    bool "Enable magic mount support"
+config KSU_SUSFS_PRIORITY_UID_FILTER
+    bool "Enable SUSFS priority UID filter"
     depends on KSU_SUSFS
     default y
     help
-        - Enable to indicate that the current SUSFS kernel supports the auto hide features for Magic Mount KernelSU
-        - Every mounts from /debug_ramdisk/workdir will be treated as magic mount and processed differently by susfs
-
-config KSU_SUSFS_SUS_SU
-    bool "Enable SUS_SU (su with hooks)"
-    depends on KSU_SUSFS
-    default y
-    help
-        - Enable SUS_SU feature that allows switching between hook-based su and inline su
-
-config KSU_SUSFS_SUS_OVERLAYFS
-    bool "Enable SUS overlayfs spoofing"
-    depends on KSU_SUSFS
-    default y
-    help
-        - Allow spoofing overlayfs to show lowerdir instead of merged layer
-
-config KSU_SUSFS_TRY_UMOUNT
-    bool "Enable try_umount for hidden mounts"
-    depends on KSU_SUSFS
-    default y
-    help
-        - Allow unmounting hidden mounts and changing their propagation to private
-
-config KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
-    bool "Auto add sus ksu default mount"
-    depends on KSU_SUSFS_SUS_MOUNT
-    default y
-    help
-        - Automatically add KSU default mount paths to the sus mount list
-
-config KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
-    bool "Auto add sus bind mount"
-    depends on KSU_SUSFS_SUS_MOUNT
-    default y
-    help
-        - Automatically add bind mounts to the sus mount list
-
-config KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
-    bool "Auto add try umount for bind mount"
-    depends on KSU_SUSFS_TRY_UMOUNT
-    default y
-    help
-        - Automatically add try umount paths for bind mounts
+        Hide configured application UIDs from getpriority, setpriority,
+        ioprio_get, and ioprio_set for unprivileged app processes.
 
 endmenu
 
