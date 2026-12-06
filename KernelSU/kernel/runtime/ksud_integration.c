@@ -1,7 +1,9 @@
 #include "feature/selinux_hide.h"
 #include <linux/rcupdate.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/vmalloc.h>
 #include <asm/current.h>
 #include <linux/compat.h>
 #include <linux/cred.h>

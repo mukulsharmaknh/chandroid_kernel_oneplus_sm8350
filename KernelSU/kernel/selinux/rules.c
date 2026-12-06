@@ -4,8 +4,10 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/lockdep.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
 
 #include "uapi/selinux.h"
 #include "klog.h" // IWYU pragma: keep

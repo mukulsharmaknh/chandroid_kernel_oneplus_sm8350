@@ -8,6 +8,7 @@
 #include "security.h"
 #endif
 #include <linux/gfp.h>
+#include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/version.h>
