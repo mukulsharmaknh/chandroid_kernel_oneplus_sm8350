@@ -8,13 +8,8 @@
 #include <trace/events/syscalls.h>
 
 #include <linux/version.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/task_stack.h>
-#endif
 #include <linux/compat.h>
-
-#include "compat/kernel_compat.h"
-#include "compat/syscall_no.h"
 
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
@@ -27,6 +22,10 @@
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
+#include "compat/samsung_rkp.h"
+
+static bool syscall_hook_manager_initialized;
+static bool samsung_rkp_initialized;
 
 #ifdef CONFIG_KRETPROBES
 
@@ -101,23 +100,12 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
-    // we need handle arm64 kernel with arm32 userspace
-    // clang-format off
-#ifdef CONFIG_COMPAT
-    #if defined(__x86_64__)
-        if (unlikely(in_compat_syscall()))
-            return;
-    #elif defined(__riscv)
-        if (unlikely(is_compat_task()))
-            return;
-    #elif defined(__aarch64__)
-        if (unlikely(is_compat_task()))
-            goto aarch64_compat;
-    #else
-        #error Unsupported arch
-    #endif
+#if defined(__x86_64__)
+    if (unlikely(in_compat_syscall()))
+#elif defined(__aarch64__) || defined(__riscv)
+    if (unlikely(is_compat_task()))
 #endif
-    // clang-format on
+        return;
 
     if (ksu_dispatcher_nr < 0)
         return;
@@ -138,21 +126,6 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
         ksu_riscv_redirect_syscall(current_regs, id, ksu_dispatcher_nr);
 #endif
     }
-
-    return;
-#if defined(__aarch64__) && defined(CONFIG_COMPAT)
-aarch64_compat:
-    if (ksu_compat_dispatcher_nr < 0)
-        return;
-
-    if (ksu_has_compat_syscall_hook(id)) {
-        struct pt_regs *current_regs = task_pt_regs(current);
-
-        /* arm32 syscall numbers are passed in r7, not arm64 x8. */
-        PT_REGS_ORIG_SYSCALL(current_regs) = (u32)id;
-        current_regs->syscallno = ksu_compat_dispatcher_nr;
-    }
-#endif
 }
 #endif
 
@@ -160,6 +133,28 @@ void __init ksu_syscall_hook_manager_init(void)
 {
     int ret;
     pr_info("hook_manager: ksu_hook_manager_init called\n");
+
+    if (ksu_dispatcher_nr < 0) {
+#if defined(__aarch64__)
+        if (!ksu_syscall_hook_fallback_required)
+            return;
+        ret = ksu_samsung_rkp_init();
+        if (ret) {
+            pr_err("hook_manager: Samsung RKP fallback unavailable: %d\n",
+                   ret);
+            return;
+        }
+        samsung_rkp_initialized = true;
+        ksu_setuid_hook_init();
+        ksu_sucompat_init();
+        ksu_avc_spoof_init();
+        return;
+#else
+        return;
+#endif
+    }
+
+    syscall_hook_manager_initialized = true;
 
 #ifdef CONFIG_KRETPROBES
     syscall_regfunc_rp = init_kretprobe("syscall_regfunc", syscall_regfunc_handler);
@@ -172,14 +167,6 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
     ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
-
-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32), ksu_hook_setresuid);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execve), ksu_hook_execve);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execveat), ksu_hook_execveat);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64), ksu_hook_newfstatat);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat), ksu_hook_faccessat);
-#endif
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
     ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
@@ -195,11 +182,23 @@ void __init ksu_syscall_hook_manager_init(void)
 
     ksu_setuid_hook_init();
     ksu_sucompat_init();
+    ksu_avc_spoof_init();
 }
 
 void __exit ksu_syscall_hook_manager_exit(void)
 {
     pr_info("hook_manager: ksu_hook_manager_exit called\n");
+    if (!syscall_hook_manager_initialized) {
+        if (samsung_rkp_initialized) {
+            ksu_samsung_rkp_exit();
+            ksu_sucompat_exit();
+            ksu_setuid_hook_exit();
+            ksu_avc_spoof_exit();
+            samsung_rkp_initialized = false;
+        }
+        ksu_syscall_hook_exit();
+        return;
+    }
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
     unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
     tracepoint_synchronize_unregister();
@@ -217,16 +216,9 @@ void __exit ksu_syscall_hook_manager_exit(void)
     ksu_unregister_syscall_hook(__NR_newfstatat);
     ksu_unregister_syscall_hook(__NR_faccessat);
 
-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execve));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execveat));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat));
-#endif
-
     ksu_syscall_hook_exit();
 
     ksu_sucompat_exit();
     ksu_setuid_hook_exit();
+    ksu_avc_spoof_exit();
 }

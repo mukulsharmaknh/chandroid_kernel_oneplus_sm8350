@@ -2637,12 +2637,13 @@ pub fn patch_boot(args: &BootPatchV2Args) -> Result<()> {
         let name = embedded_module_name(&kmi);
         println!("- KMI: {kmi}");
         println!("- Embedded module: {name}");
-        assets::get_asset(&name)
+        assets::get_asset_data(&name)
             .with_context(|| format!("no embedded KernelSU module for KMI {kmi}: {name}"))?
             .into_owned()
     };
 
     let mut params = Vec::new();
+    args.config.validate()?;
     args.config.apply(&mut params);
     let params = params.join(" ");
     if !params.is_empty() {

@@ -5,12 +5,10 @@
 #ifndef KERNELSU_KSU_H
 #define KERNELSU_KSU_H
 
-#include "prelude.h"
-#include <stdint.h>
-#include <sys/types.h>
+#include <cstdint>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
-#include <sys/syscall.h>
+#include <utility>
 
 #include "uapi/ksu.h"
 
@@ -26,57 +24,59 @@ bool is_safe_mode();
 
 bool is_lkm_mode();
 
-bool is_manager();
+bool is_lkm_bundled();
 
 bool is_late_load_mode();
 
-bool is_lkm_bundled();
+bool is_manager();
 
-bool is_pr_build();
+using p_key_t = char[KSU_MAX_PACKAGE_NAME];
 
-void get_full_version(char* buff);
+bool set_app_profile(const app_profile *profile);
 
-bool set_app_profile(const struct app_profile *profile);
+int get_app_profile(app_profile *profile);
 
-int get_app_profile(struct app_profile* profile);
+const char* get_hook_mode(void);
 
-void get_hook_type(char *buff);
+const char* get_version_tag(void);
 
-int get_kernel_patch_implement();
+uid_t get_manager_appid(void);
 
-bool set_dynamic_manager(unsigned int size, const char* hash);
-
-bool get_dynamic_manager(struct ksu_dynamic_manager_cmd* config);
-
-bool clear_dynamic_manager();
+bool is_zygisk_enabled();
 
 // Su compat
 bool set_su_enabled(bool enabled);
+
 bool is_su_enabled();
-
-// sulog
-bool is_sulog_enabled();
-
-bool set_sulog_enabled(bool enabled);
 
 // Kernel umount
 bool set_kernel_umount_enabled(bool enabled);
+
 bool is_kernel_umount_enabled();
+
+// ADB root
+bool set_adb_root_enabled(bool enabled);
+
+bool is_adb_root_enabled();
 
 // SELinux hide
 int set_selinux_hide_enabled(bool enabled);
 
 bool is_selinux_hide_enabled();
 
-bool get_managers_list(struct ksu_get_managers_cmd **out_cmd);
+// Avc spoof
+bool set_avc_spoof_enabled(bool enabled);
+
+bool is_avc_spoof_enabled();
+
 bool get_allow_list(struct ksu_new_get_allow_list_cmd *);
 
-// Legacy Compatible
-struct ksu_version_info legacy_get_info();
-
-struct ksu_version_info {
-    int32_t version;
-    int32_t flags;
-};
+inline std::pair<int, int> legacy_get_info() {
+    int32_t version = -1;
+    int32_t flags = 0;
+    int32_t result = 0;
+    prctl(0xDEADBEEF, 2, &version, &flags, &result);
+    return {version, flags};
+}
 
 #endif //KERNELSU_KSU_H
