@@ -5,13 +5,17 @@
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/mm.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
 #include <linux/pgtable.h>
+#else
+#include <asm/pgtable.h>
+#endif
 #include <linux/uaccess.h>
 #include <asm/current.h>
 #include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/types.h>
-#include <linux/version.h>
 #include <linux/sched/task_stack.h>
 #include <linux/ptrace.h>
 #include <linux/namei.h>
@@ -23,7 +27,11 @@
 #include <linux/task_work.h>
 #ifdef CONFIG_KSU_SUSFS
 #include <linux/susfs_def.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 #include <linux/minmax.h>
+#else
+#include <linux/kernel.h>
+#endif
 #include "selinux/selinux.h"
 #include "objsec.h"
 #include "runtime/ksud.h"
