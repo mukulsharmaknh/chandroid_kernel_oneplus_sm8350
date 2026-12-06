@@ -20,6 +20,15 @@ struct selinux_policy *ksu_dup_live_sepolicy(void);
 void ksu_repoint_original_types(struct policydb *db);
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+#ifndef symtab_search
+#define symtab_search(s, name) hashtab_search((s)->table, name)
+#endif
+#ifndef symtab_insert
+#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
+#endif
+#endif
+
 struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
 
 int ksu_policydb_fixup_len(struct policydb *db, const char *tag);
