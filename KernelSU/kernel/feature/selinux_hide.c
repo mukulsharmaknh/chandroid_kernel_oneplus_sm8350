@@ -1544,6 +1544,7 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
     return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
 static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, struct sidtab_entry *entry,
                                   char **scontext, u32 *scontext_len)
 {
@@ -1557,13 +1558,18 @@ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, str
         sidtab_sid2str_put(sidtab, entry, *scontext, *scontext_len);
     return rc;
 }
+#endif
 
 SUSFS_EXPORT int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
                                                u32 *scontext_len)
 {
     struct policydb *policydb;
     struct sidtab *sidtab;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     struct sidtab_entry *entry;
+#else
+    struct context *context;
+#endif
     int rc = 0;
 
     if (scontext)
@@ -1575,6 +1581,7 @@ SUSFS_EXPORT int security_sid_to_context_with_policy(struct selinux_policy *poli
     policydb = &policy->policydb;
     sidtab = policy->sidtab;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     // removed: force
     entry = sidtab_search_entry(sidtab, sid);
     if (!entry) {
@@ -1585,6 +1592,16 @@ SUSFS_EXPORT int security_sid_to_context_with_policy(struct selinux_policy *poli
     // removed: only_invalid
 
     rc = sidtab_entry_to_string(policydb, sidtab, entry, scontext, scontext_len);
+#else
+    context = sidtab_search(sidtab, sid);
+    if (!context) {
+        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
+        rc = -EINVAL;
+        goto out_unlock;
+    }
+
+    rc = context_struct_to_string(policydb, context, scontext, scontext_len);
+#endif
 
 out_unlock:
     return rc;

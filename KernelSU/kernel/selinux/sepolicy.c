@@ -583,7 +583,12 @@ static bool add_filename_trans(struct policydb *db, const char *s,
 {
     struct type_datum *src, *tgt, *def;
     struct class_datum *cls;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     struct filename_trans_key *new_key = NULL;
+#else
+    struct filename_trans *new_key = NULL;
+    char *name_copy = NULL;
+#endif
     int rc;
 
     src = symtab_search(&db->p_types, s);
@@ -607,6 +612,7 @@ static bool add_filename_trans(struct policydb *db, const char *s,
         return false;
     }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     struct filename_trans_key key;
     key.ttype = tgt->value;
     key.tclass = cls->value;
@@ -665,6 +671,61 @@ free_trans:
     kfree(trans);
 out:
     return false;
+#else
+    struct filename_trans key;
+    key.stype = src->value;
+    key.ttype = tgt->value;
+    key.tclass = cls->value;
+    key.name = o;
+
+    struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
+    if (trans) {
+        trans->otype = def->value;
+        return true;
+    }
+
+    trans = kzalloc(sizeof(*trans), GFP_KERNEL);
+    if (!trans) {
+        pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
+        return false;
+    }
+    new_key = kzalloc(sizeof(*new_key), GFP_KERNEL);
+    if (!new_key) {
+        pr_err("add_filename_trans: alloc filename_trans failed\n");
+        kfree(trans);
+        return false;
+    }
+    name_copy = kstrdup(o, GFP_KERNEL);
+    if (!name_copy) {
+        pr_err("add_filename_trans: kstrdup name failed\n");
+        kfree(new_key);
+        kfree(trans);
+        return false;
+    }
+
+    *new_key = key;
+    new_key->name = name_copy;
+    trans->otype = def->value;
+
+    rc = ebitmap_set_bit(&db->filename_trans_ttypes, new_key->ttype, 1);
+    if (rc) {
+        pr_err("add_filename_trans: ebitmap_set_bit failed: %d\n", rc);
+        kfree(name_copy);
+        kfree(new_key);
+        kfree(trans);
+        return false;
+    }
+
+    rc = hashtab_insert(db->filename_trans, new_key, trans);
+    if (rc) {
+        pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
+        kfree(name_copy);
+        kfree(new_key);
+        kfree(trans);
+        return false;
+    }
+    return true;
+#endif
 }
 
 static bool add_genfscon(struct policydb *db, const char *fs_name,
