@@ -492,11 +492,27 @@ ksu_anon_inode_make_secure_inode(const char *name,
     if (IS_ERR(inode))
         return inode;
     inode->i_flags &= ~S_PRIVATE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     error = security_inode_init_security_anon(inode, &qname, context_inode);
     if (error) {
         iput(inode);
         return ERR_PTR(error);
     }
+#else
+    (void)qname;
+    (void)context_inode;
+    (void)error;
+    {
+        struct inode_security_struct *isec = ksu_selinux_inode(inode);
+        if (isec && !IS_ERR(isec)) {
+            spin_lock(&isec->lock);
+            isec->sclass = SECCLASS_FILE;
+            isec->sid = ksu_file_sid;
+            isec->initialized = LABEL_INITIALIZED;
+            spin_unlock(&isec->lock);
+        }
+    }
+#endif
     return inode;
 }
 
